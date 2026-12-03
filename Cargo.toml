@@ -1,0 +1,48 @@
+[package]
+name = "rust-downloader"
+version = "0.6.5"
+edition = "2021"
+description = "Rust 自研下载器 V3：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
+license = "MIT"
+
+[[bin]]
+name = "rdl"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+# native-tls（系统根证书）：走系统证书库，公司代理/自签 CA 也能认；
+# rustls + webpki-roots 只认 Mozilla 根证书，在带 MITM 代理的环境会报 UnknownIssuer。
+reqwest = { version = "0.12", features = ["stream", "gzip", "json"] }
+clap = { version = "4", features = ["derive"] }
+indicatif = "0.17"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+sha2 = "0.10"
+url = "2"
+# 流媒体（V2）：HLS AES-128 解密 + DASH MPD 解析
+# V3：GUI 用 egui + glow（OpenGL，不用 GPU 驱动，Mac/Win/Linux 都能跑）；
+# wgpu 没开是为了无头机也能测（llvmpipe 软 GL），界面是下载管理器，用不上 Metal/Vulkan
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
+# V3：嗅探本地服务 127.0.0.1:8472
+axum = "0.8"
+# V3.3：GUI 里“浏览…”选保存目录（原生文件对话框，macOS 用访达的选框）
+rfd = "0.15"
+aes = "0.8"
+cbc = "0.1"
+# decrypt_padded_vec_mut 需要 cipher 的 block-padding + alloc 特性
+cipher = { version = "0.4", features = ["block-padding", "alloc"] }
+roxmltree = "0.20"
+
+# V2 可选：BitTorrent（默认不开启，避免首次编译太重）
+# librqbit = { version = "9", optional = true }
+# [features]
+# default = []
+# torrent = ["librqbit"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

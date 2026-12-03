@@ -1,0 +1,159 @@
+# Rust 下载器 — rdl V3（图形界面 + 视频嗅探）
+
+Rust 自研下载器，当前版本 0.6.4：图形界面 + 浏览器视频嗅探 + yt-dlp 解析（V2.1 的 HF、V2 的流媒体、V1.2 的限速 + 任务队列 + 分类归档都在）。
+
+V3 改动：
+- GUI：`rdl gui` 打开 egui 下载管理器（填链接、线程、限速、任务列表、进度、日志），直链、流媒体、HF 链接都支持；轮询嗅探服务，扩展抓到的视频出现在同一个列表。中文显示：内嵌了思源黑体 SC 子集（`assets/NotoSansSC-subset.ttf`，7.4MB，生成方法见 `assets/README.md`）——egui 不认系统字体，它用的 ab_glyph 只读 TTF 读不了 .ttc/.otf，不内嵌中文全是方框
+- GUI 0.6.1：任务上点右键可以“在访达中显示”（macOS 用 `open -R` 选中文件）和“复制文件路径”；完成时的日志也写绝对路径，不用再猜文件在哪。保存位置规则没变：“保存到”留空就存在启动 GUI 的那个目录（终端当前目录），用链接里的文件名
+- GUI 0.6.2：任务列表改成以文件为主——标题行显示状态 + 文件名（比如“完成 1109824”），链接放到下面灰色小字；下完一眼看到的就是文件，不是一长串链接
+- 扩展 0.6.2：浏览器里任意链接点右键 → “用 rdl 下载这个链接”，直接发给本机服务开始下载（文件存 `~/Downloads`，`rdl gui` 里也能看到）；服务没跑会弹通知提醒先跑 `rdl serve`。扩展还多了个 rdl 图标（`icon.png`）
+- GUI 0.6.3：“保存到”旁边加了“浏览…”按钮，点开访达的选框挑个文件夹就行；也可以直接在框里填文件夹路径或完整文件路径，空着还是存当前目录
+- 0.6.3：下载站的链接本身没文件名时（比如 `/1109824?module=download…`），改用服务器响应头 `Content-Disposition` 里的真名（比如 `xxx.exe`），支持 `filename=` 和中文的 `filename*=UTF-8''…` 两种写法；GUI、命令行直接下载、`rdl serve` 三条路都用。用户自己填了完整文件路径时不改动，以用户为准
+- 0.6.4：服务器连文件名也不给时，下完按文件头魔数自动补后缀——没后缀的文件才补，认得出才补：MZ→exe、%PDF→pdf、PK→zip、PNG/JPG/GIF/WEBP、ftyp→mp4、gz/7z/rar/tar；已有后缀的不动，认不出的也不动（比如纯文本）。GUI 任务列表和日志、命令行完成行都会显示补完后的名字
+- 嗅探：`rdl serve` 起本地服务（只绑 127.0.0.1:8472），`extension/` 是 Chrome 扩展：抓 `.m3u8`/`.mpd`/`.mp4` 链接，点下载发给本机服务，文件存 `~/Downloads`
+- yt-dlp：`rdl yt <页面链接>` 解析后下载（m3u8 走流媒体引擎，直链走下载引擎，分离音视频轨让 yt-dlp 自己下合并；没装 yt-dlp 会提示安装）
+
+V2.1 改动：
+- HF：`rdl hf list <仓库>` 列文件（大小 + LFS SHA256）；`rdl hf get <仓库> <文件>` 下一个，下完自动验 SHA256；`rdl hf all <仓库> --include safetensors` 批量下
+- 签名过期问题：不预解析 CDN 直链，每次分片请求都走 HF resolve 链接，HF 每次 302 给一个新签名（实测 Range 透过重定向依然返回 206）
+- HF 链接默认 16 线程（普通链接默认 8）；私有/受限模型设 `HF_TOKEN` 环境变量
+- 直接 `rdl https://huggingface.co/.../resolve/...` 也行，会自动走 HF 模式
+
+V2.1 改动：
+- HF：`rdl hf list <仓库>` 列文件（大小 + LFS SHA256）；`rdl hf get <仓库> <文件>` 下一个，下完自动验 SHA256；`rdl hf all <仓库> --include safetensors` 批量下
+- 签名过期问题：不预解析 CDN 直链，每次分片请求都走 HF resolve 链接，HF 每次 302 给一个新签名（实测 Range 透过重定向依然返回 206）
+- HF 链接默认 16 线程（普通链接默认 8）；私有/受限模型设 `HF_TOKEN` 环境变量
+- 直接 `rdl https://huggingface.co/.../resolve/...` 也行，会自动走 HF 模式
+
+V2 改动（BT/磁力已跳过，用户决定 2026-12-02：现在很少人用了，不进默认构建）：
+- 流媒体：`rdl stream <m3u8/mpd 链接> [-o out.mp4] [--quality 720] [-t 线程]`，直接 `rdl <m3u8/mpd 链接>` 也行，会自动识别
+- HLS：主播放列表按 BANDWIDTH 选清晰度（或 `--quality` 限高），分片并发下，AES-128 加密的用 KEY 解密，ffmpeg 合并；没 ffmpeg 时 TS 直接拼接
+- DASH：MPD 里按 bandwidth 选视频 + 音频，SegmentTemplate 拉分片，ffmpeg 合并音视频（fMP4 必须装 ffmpeg）
+- 只做公开无 DRM 的 VOD 流；直播、DRM、fMP4 的 HLS（#EXT-X-MAP）暂不支持，会明确报错，不出坏文件
+- 分片临时目录放输出文件旁边（`.<文件名>.rdl-tmp-<随机>`），成功后删掉；`/tmp` 经常是小 tmpfs，大视频会写满
+
+抄谁的优点，看 `ANALYSIS.md`：IDM 的动态分段思想、TDM Fast 的 64 线程探测流程和视频/HF 方向、迅雷的多源/P2P 方向（BT 已跳过）。
+
+## 跑起来
+
+```bash
+cargo run --release -- <URL> [-o 输出文件] [-t 线程数]
+
+# 例子
+cargo run --release -- https://example.com/file.zip -o file.zip -t 16
+./target/release/rdl https://example.com/big.iso -t 32
+```
+
+参数：
+
+- `URL`：必填，HTTP/HTTPS
+- `-o / --output`：不填就用链接最后一段文件名
+- `-t / --threads`：默认 8，上限 64；服务器不支持 Range 时自动退化成 1
+
+## 它是怎么工作的
+
+1. HEAD 探测 `Content-Length` 和 `Accept-Ranges`，不支持 Range / 小于 8MB / 未知大小就单线程
+2. 支持 Range 就切成 N 段并行下，每段 `Range: bytes=start-end`，回 206 才写
+3. 预分配 `.part` 文件，按偏移写，不用先下小文件再合并
+4. 每段 `done` 写 `.json`，中断后重跑同一条命令自动续传
+5. 总量对上才 rename 成最终名，对不上不 rename
+
+## 测一下
+
+```bash
+# 1. 小文件单线程
+cargo run --release -- https://example.com/small.zip
+
+# 2. 大文件分段（Go 安装包，支持 Range；别用 Cloudflare speed test 测多线程，它不支持 Range）
+cargo run --release -- https://go.dev/dl/go1.23.0.linux-amd64.tar.gz -o go.tgz -t 8
+
+# 3. 断点：下到一半 Ctrl+C，再跑同一条命令，看是不是从断点继续
+#    （.json 每秒落盘，段内进度不丢；重跑应该几秒就续完，不是重下）
+cargo run --release -- https://go.dev/dl/go1.23.0.linux-amd64.tar.gz -o go.tgz -t 8
+
+# 4. 校验（官方 SHA256：905a297f19ead44780548933e0ff1a1b86e8327bb459e92f9c0012569f76f5e3）
+shasum -a 256 go.tgz
+tar tzf go.tgz > /dev/null && echo "tar OK"
+```
+
+实测（2026-12-02，Linux 虚拟机）：1 MB 单线程 1.38 秒；Go 70 MB 八线程中断后续传 4.5 秒完成，SHA256 和官方一致。
+
+## 流媒体（V2）
+
+```bash
+# HLS：Mux 公开测试流，--quality 720 选 1280x720
+rdl stream https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8 -o mux720.mp4 --quality 720
+
+# DASH：Big Buck Bunny，--quality 480 选 768x432（1500k）+ 音频
+rdl stream https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd -o bbb480.mp4 --quality 480
+
+# 直接给链接也行，不用 stream 子命令
+rdl https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8 -o mux.mp4
+```
+
+实测（2026-12-02）：HLS 720p 64 个分片，162MB，ffprobe h264 1280x720 + aac；DASH 480p 117MB 19 秒，h264 768x432 + aac，时长 634.6 秒完整；AES-128 加密流用 ffmpeg 自制 3 分片本地验证通过（解密后 h264 + aac，时长 20.15 秒）。注意：流媒体没有断点续传，中断重跑会重新下；DASH 必须装 ffmpeg。
+
+## HuggingFace（V2.1）
+
+```bash
+# 列文件
+rdl hf list Qwen/Qwen2.5-0.5B
+
+# 下一个文件（自动验 SHA256）
+rdl hf get distilbert/distilbert-base-uncased pytorch_model.bin
+
+# 批量下 safetensors 分片
+rdl hf all Qwen/Qwen2.5-7B --include safetensors -o Qwen2.5-7B
+
+# 私有/受限模型
+export HF_TOKEN=hf_xxxx
+rdl hf get <私有仓库> <文件>
+```
+
+实测（2026-12-03）：`distilbert-base-uncased/pytorch_model.bin` 255.6MB，16 线程 51 秒下完，SHA256 和官方一致；中断在 34.7MB 处杀掉，重跑续传完成，校验通过；`--all --include tokenizer` 批量 2 个小文件成功。注意：resolve 链接的顺序是 `/resolve/<revision>/<文件>`，写反了会 404（修过一次）；SHA256 校验的 8MB 缓冲必须放堆上，放栈上会栈溢出（修过一次）。
+
+## 图形界面 + 嗅探（V3）
+
+```bash
+# 图形界面
+rdl gui
+
+# 嗅探服务（浏览器扩展用，先跑这个再装扩展）
+rdl serve
+
+# 解析页面后下载
+rdl yt https://www.youtube.com/watch?v=aqz-KE-bpKQ
+rdl yt https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8
+```
+
+扩展安装见 `extension/README.md`（Chrome → chrome://extensions → 开发者模式 → 加载已解压的扩展程序）。
+
+实测（2026-12-03，Linux 虚拟机）：serve 的 `GET /`、`POST /sniff`、`GET /tasks` 全通，Mux 240p 流 20MB 嗅探下载完成，ffprobe h264 + aac、时长 634.6 秒；`rdl yt` 走 m3u8 引擎下完 64 个分片，直链 mp4 走下载引擎下完 788KB；扩展的 manifest + JS 用 node 校验通过。GUI 也跑通了：Xvfb 下窗口正常打开，中文正常显示（内嵌字体之后），用 xdotool 点“开始下载”下完 httpbin 1MB，任务显示 完成 100.0% 1.0 MB/1.0 MB 1.82 MB/s，文件 1048576 字节对得上。YouTube 也跑通了：`rdl yt` 解析 Big Buck Bunny 拿到 53 个格式，Rick Astley（Never Gonna Give You Up）走分离轨完整下完并合并，243,823,847 字节，ffprobe av1 + aac、时长 213.1 秒。注意：yt-dlp 返回的格式里 vcodec/acodec 是空的（不是 "none"）一般是直链文件，按音画合一算（修过一次）；YouTube 的 HLS 是 fMP4 分片，流媒体引擎下不了，`rdl yt` 会自动改走 yt-dlp 原生下载（修过一次，之前是直接报错退出）；无头机上点 GUI 输入框要先 `xdotool windowfocus`，不然键盘焦点不在窗口上，字打不进去（Mac 真机上没这个问题）。0.6.5 起 `rdl yt` 默认清晰度上限 1080p（Rick Astley 那次 2160p 下了 244MB，同样视频 1080p 会小很多）；`--quality 720` 可再压，`--quality 0` 为不设限拿最高。
+
+## 任务队列
+
+```bash
+rdl add https://example.com/a.zip
+rdl add https://example.com/b.mp4 -t 16
+rdl list
+rdl start --dest-dir ~/Downloads
+# a.zip → ~/Downloads/archive/a.zip，b.mp4 → ~/Downloads/video/b.mp4
+rdl remove <id>   # 只删任务，不删文件
+rdl clear         # 清空队列，不删文件
+```
+
+## 限速
+
+```bash
+rdl https://example.com/big.iso --limit 2M
+rdl start --limit 1M   # 覆盖队列里所有任务的限速
+```
+
+实测：10MB @ 2M 用时 5.62 秒，平均 1.78 MB/s。
+
+## 文件
+
+- `Cargo.toml` — 依赖：tokio、reqwest(rustls)、clap、indicatif、anyhow、serde、sha2
+- `src/main.rs` — CLI、进度条、实时/平均速度、ETA
+- `src/engine.rs` — 探测、分段、并发、重试、断点、校验
+- `ANALYSIS.md` — 三款下载器对比 + 架构设计 + 路线
