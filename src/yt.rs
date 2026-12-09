@@ -264,6 +264,39 @@ async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: 
     }
 }
 
+/// yt-dlp 解析页面：先用默认客户端；YouTube 弹“Sign in to confirm you're not a bot”
+/// 时换安卓客户端再试（安卓客户端常能绕过，但 SABR 实验可能只剩低清晰度）。
+/// 返回（JSON 文本，用的客户端：None=默认，Some("android")=安卓）。
+/// 注意：后面原生下载那档也要带同一个客户端参数，不然又会撞上验证。
+async fn fetch_yt_json(page_url: &str) -> Result<(Vec<u8>, Option<&'static str>)> {
+    let out = tokio::process::Command::new("yt-dlp")
+        .args(["-J", "--no-playlist", "--no-warnings", page_url])
+        .output()
+        .await
+        .context("调 yt-dlp 失败")?;
+    if out.status.success() {
+        return Ok((out.stdout, None));
+    }
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !err.contains("not a bot") {
+        return Err(anyhow!("yt-dlp 解析失败：{}", err.trim()));
+    }
+    println!("YouTube 要求验证登录，换安卓客户端再试（清晰度可能低一些）…");
+    let out2 = tokio::process::Command::new("yt-dlp")
+        .args(["--extractor-args", "youtube:player_client=android", "-J", "--no-playlist", "--no-warnings", page_url])
+        .output()
+        .await
+        .context("调 yt-dlp 失败")?;
+    if out2.status.success() {
+        return Ok((out2.stdout, Some("android")));
+    }
+    let err2 = String::from_utf8_lossy(&out2.stderr).into_owned();
+    Err(anyhow!(
+        "yt-dlp 解析失败：{}（这个视频 YouTube 要求登录验证，安卓客户端也没绕过；可以浏览器登录 YouTube 后再试，或换个网络再试）",
+        err2.trim()
+    ))
+}
+
 /// progress：有就把下载进度回写给调用方（GUI 的任务行就靠它刷进度条）；
 /// 不填就用空回调，命令行照常用 indicatif 的进度条。
 /// 注意：只有 m3u8 / 直链这两档有进度，yt-dlp 原生下载合并那档没有。
@@ -282,16 +315,8 @@ pub async fn download_yt(
     } else {
         println!("清晰度上限：{}p（短边；--quality 可改，0 为不设限）", quality);
     }
-    let out = tokio::process::Command::new("yt-dlp")
-        .args(["-J", "--no-playlist", "--no-warnings", page_url])
-        .output()
-        .await
-        .context("调 yt-dlp 失败")?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!("yt-dlp 解析失败：{}", err.trim()));
-    }
-    let info: YtInfo = serde_json::from_slice(&out.stdout).context("yt-dlp 返回的 JSON 解析失败")?;
+    let (json, client) = fetch_yt_json(page_url).await?;
+    let info: YtInfo = serde_json::from_slice(&json).context("yt-dlp 返回的 JSON 解析失败")?;
     let title = sanitize_filename(info.title.as_deref().unwrap_or("video"));
     let formats = info.formats.unwrap_or_default();
     if formats.is_empty() {
@@ -407,7 +432,12 @@ pub async fn download_yt(
             )
         },
     };
-    let status = tokio::process::Command::new("yt-dlp")
+    // 解析时换了客户端，这里也要带同一个，不然原生下载又会撞上验证
+    let mut dl_cmd = tokio::process::Command::new("yt-dlp");
+    if let Some(c) = client {
+        dl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", c)]);
+    }
+    let status = dl_cmd
         .args(["-f", &format_sel, "--merge-output-format", "mp4", "-o"])
         .arg(&out_file)
         .arg(page_url)
