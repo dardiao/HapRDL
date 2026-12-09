@@ -165,29 +165,27 @@ async fn download_hls(
 ) -> Result<PathBuf> {
     let mut playlist_url = url.to_string();
     let mut text = fetch_text(client, &playlist_url).await?;
-    // 主播放列表：选清晰度
+    // 主播放列表：选清晰度（按短边算：竖屏 1080x1920 也是 1080p）
     if text.contains("#EXT-X-STREAM-INF") {
-        let mut best: Option<(u64, u32, String)> = None; // (bandwidth, height, uri)
+        let mut best: Option<(u64, u32, String)> = None; // (bandwidth, short_side, uri)
         let mut lines = text.lines().peekable();
         while let Some(line) = lines.next() {
             if line.starts_with("#EXT-X-STREAM-INF") {
                 let bw: u64 = parse_attr(line, "BANDWIDTH").and_then(|s| s.parse().ok()).unwrap_or(0);
-                let height: u32 = parse_attr(line, "RESOLUTION")
-                    .and_then(|r| r.split('x').nth(1)?.parse().ok())
-                    .unwrap_or(0);
+                let dim = parse_resolution_dim(line);
                 if let Some(uri) = lines.next() {
                     let uri = uri.trim().to_string();
                     let ok = match quality {
-                        Some(q) => height <= q,
+                        Some(q) => dim <= q,
                         None => true,
                     };
                     if ok && best.as_ref().map(|(b, _, _)| bw > *b).unwrap_or(true) {
-                        best = Some((bw, height, uri));
+                        best = Some((bw, dim, uri));
                     }
                 }
             }
         }
-        let (_, height, uri) = best
+        let (_, dim, uri) = best
             .or_else(|| {
                 // --quality 太低，谁都不满足：退回最低清晰度
                 let mut lowest: Option<(u64, u32, String)> = None;
@@ -195,12 +193,10 @@ async fn download_hls(
                 while let Some(line) = lines.next() {
                     if line.starts_with("#EXT-X-STREAM-INF") {
                         let bw: u64 = parse_attr(line, "BANDWIDTH").and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let h: u32 = parse_attr(line, "RESOLUTION")
-                            .and_then(|r| r.split('x').nth(1)?.parse().ok())
-                            .unwrap_or(0);
+                        let d = parse_resolution_dim(line);
                         if let Some(u) = lines.next() {
                             if lowest.as_ref().map(|(b, _, _)| bw < *b).unwrap_or(true) {
-                                lowest = Some((bw, h, u.trim().to_string()));
+                                lowest = Some((bw, d, u.trim().to_string()));
                             }
                         }
                     }
@@ -208,7 +204,7 @@ async fn download_hls(
                 lowest
             })
             .ok_or_else(|| anyhow!("主播放列表里没有找到视频流"))?;
-        println!("HLS 清晰度：{}p", height);
+        println!("HLS 清晰度：{}p", dim);
         playlist_url = resolve(&playlist_url, &uri);
         text = fetch_text(client, &playlist_url).await?;
     }
@@ -352,7 +348,26 @@ async fn download_segments(
 struct DashRep {
     id: String,
     bandwidth: u64,
+    width: u32,
     height: u32,
+}
+
+/// RESOLUTION=WxH 里的短边（竖屏 1080x1920 也是 1080p）；一边没给按另一边算。
+fn parse_resolution_dim(line: &str) -> u32 {
+    match parse_attr(line, "RESOLUTION") {
+        Some(r) => {
+            let mut it = r.split('x');
+            let w: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let h: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            match (w, h) {
+                (0, 0) => 0,
+                (0, h) => h,
+                (w, 0) => w,
+                (w, h) => w.min(h),
+            }
+        }
+        None => 0,
+    }
 }
 
 fn attr<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<&'a str> {
@@ -409,11 +424,21 @@ async fn download_dash(
             let r = DashRep {
                 id: attr(rep, "id").unwrap_or("").to_string(),
                 bandwidth: attr(rep, "bandwidth").and_then(|s| s.parse().ok()).unwrap_or(0),
+                width: attr(rep, "width").and_then(|s| s.parse().ok()).unwrap_or(0),
                 height: attr(rep, "height").and_then(|s| s.parse().ok()).unwrap_or(0),
             };
             let slot = if is_video { &mut video } else { &mut audio };
+            // 视频轨按短边过滤（竖屏 1080x1920 也是 1080p）；音频不过滤
             let ok = match (quality, is_video) {
-                (Some(q), true) => r.height <= q,
+                (Some(q), true) => {
+                    let d = match (r.width, r.height) {
+                        (0, 0) => 0,
+                        (0, h) => h,
+                        (w, 0) => w,
+                        (w, h) => w.min(h),
+                    };
+                    d <= q
+                }
                 _ => true,
             };
             if ok {
@@ -425,7 +450,13 @@ async fn download_dash(
         }
     }
     let (vrep, vmedia, vinit, vdur, vts, vstart) = video.ok_or_else(|| anyhow!("MPD 里没有找到视频流（只支持 SegmentTemplate）"))?;
-    println!("DASH 视频：{} {}p（{} bps）", vrep.id, vrep.height, vrep.bandwidth);
+    let vdim = match (vrep.width, vrep.height) {
+        (0, 0) => 0,
+        (0, h) => h,
+        (w, 0) => w,
+        (w, h) => w.min(h),
+    };
+    println!("DASH 视频：{} {}p（{} bps）", vrep.id, vdim, vrep.bandwidth);
     let num_segs = if duration_s > 0.0 {
         ((duration_s * vts as f64) / vdur as f64).ceil() as u64
     } else {
@@ -564,7 +595,7 @@ pub async fn download_stream(
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
 ) -> Result<PathBuf> {
     let client = Client::builder()
-        .user_agent("rust-downloader/0.6.5")
+        .user_agent("rust-downloader/0.6.7")
         .build()?;
     let base = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if base.ends_with(".m3u8") {

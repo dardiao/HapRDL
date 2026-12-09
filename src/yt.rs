@@ -25,12 +25,25 @@ struct YtInfo {
 struct YtFormat {
     url: Option<String>,
     ext: Option<String>,
+    width: Option<u32>,
     height: Option<u32>,
     vcodec: Option<String>,
     acodec: Option<String>,
     protocol: Option<String>,
+    format_id: Option<String>,
     tbr: Option<f64>,
     abr: Option<f64>,
+}
+
+/// 清晰度的“p”按短边算：横屏 1920x1080 是 1080p，竖屏 1080x1920 也是 1080p。
+/// 一边没给就按另一边算，两边都没给按 0（算满足上限）。
+fn short_side(f: &YtFormat) -> u32 {
+    match (f.width.unwrap_or(0), f.height.unwrap_or(0)) {
+        (0, 0) => 0,
+        (0, h) => h,
+        (w, 0) => w,
+        (w, h) => w.min(h),
+    }
 }
 
 fn check_ytdlp() -> Result<()> {
@@ -61,9 +74,10 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
-/// 在上限内挑格式：先取满足 0 < height <= quality 的最高者；
+/// 在上限内挑格式：先取满足 0 < dim <= quality 的最高者；
 /// 都不满足（比如只有 2160p）就退回最低清晰度，不让下载直接失败。
-/// quality == 0 为不设限；height == 0（没给高度）按满足上限算。
+/// quality == 0 为不设限；dim == 0（没给尺寸）按满足上限算。
+/// 调用方传的是短边（见 short_side），不是高。
 fn pick_under_cap(cands: &[(u32, String)], quality: u32) -> Option<(u32, String)> {
     if cands.is_empty() {
         return None;
@@ -102,8 +116,8 @@ fn pick_m3u8_video_audio(formats: &[YtFormat], quality: u32) -> (Option<(u32, St
         if v == "none" && a != "none" {
             audio_cands.push((f.abr.or(f.tbr).unwrap_or(0.0), url));
         } else {
-            // 纯视频（a == "none"）或音画合一（a 有值或没给）
-            video_cands.push((f.height.unwrap_or(0), url, a == "none"));
+            // 纯视频（a == "none"）或音画合一（a 有值或没给）；清晰度按短边算
+            video_cands.push((short_side(f), url, a == "none"));
         }
     }
     let pairs: Vec<(u32, String)> = video_cands.iter().map(|(h, u, _)| (*h, u.clone())).collect();
@@ -118,6 +132,83 @@ fn pick_m3u8_video_audio(formats: &[YtFormat], quality: u32) -> (Option<(u32, St
         .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(_, u)| u.clone());
     (picked, audio)
+}
+
+/// 直链音画合一格式里挑：按短边上限取最高分（短边*10 + mp4 加 1）；
+/// 都不满足上限就退回短边最小的，不让下载直接失败。
+fn pick_direct_combined(formats: &[YtFormat], quality: u32) -> Option<String> {
+    let mut combined: Vec<(u32, u32, String)> = Vec::new(); // (score, short_side, url)
+    for f in formats {
+        let url = match &f.url {
+            Some(u) => u,
+            None => continue,
+        };
+        // vcodec/acodec 没给（None）一般是直链文件，按音画合一算；
+        // 明确标 "none" 的才是纯视频轨/纯音频轨
+        let v = f.vcodec.as_deref().unwrap_or("unknown");
+        let a = f.acodec.as_deref().unwrap_or("unknown");
+        if v != "none" && a != "none" {
+            let d = short_side(f);
+            let is_mp4 = f.ext.as_deref() == Some("mp4");
+            let score = d * 10 + if is_mp4 { 1 } else { 0 };
+            combined.push((score, d, url.clone()));
+        }
+    }
+    let mut under: Vec<&(u32, u32, String)> = combined
+        .iter()
+        .filter(|(_, d, _)| quality == 0 || *d == 0 || *d <= quality)
+        .collect();
+    under.sort_by_key(|(s, _, _)| *s);
+    match under.last() {
+        Some((_, _, u)) => Some((*u).clone()),
+        None => {
+            let mut sorted: Vec<&(u32, u32, String)> = combined.iter().collect();
+            sorted.sort_by_key(|(_, d, _)| *d);
+            sorted.first().map(|(_, _, u)| (*u).clone())
+        }
+    }
+}
+
+/// 只有分离音视频轨时用：按短边上限挑最好的纯视频轨（format_id）和最好的纯音频轨（format_id），
+/// 调用方拿 `-f <视频>+<音频>` 让 yt-dlp 自己下合并。
+fn pick_split_tracks(formats: &[YtFormat], quality: u32) -> (Option<String>, Option<String>) {
+    let mut video_cands: Vec<(u32, u32, String)> = Vec::new(); // (short_side, score, format_id)
+    let mut audio_cands: Vec<(f64, String)> = Vec::new(); // (abr/tbr, format_id)
+    for f in formats {
+        let Some(fid) = &f.format_id else {
+            continue;
+        };
+        let v = f.vcodec.as_deref().unwrap_or("unknown");
+        let a = f.acodec.as_deref().unwrap_or("unknown");
+        if v != "none" && a == "none" {
+            let d = short_side(f);
+            let score = d * 10 + if f.ext.as_deref() == Some("mp4") { 1 } else { 0 };
+            video_cands.push((d, score, fid.clone()));
+        } else if v == "none" && a != "none" {
+            audio_cands.push((f.abr.or(f.tbr).unwrap_or(0.0), fid.clone()));
+        }
+    }
+    // 视频：上限内短边最大的；都不满足退回短边最小的
+    let video = {
+        let mut under: Vec<&(u32, u32, String)> = video_cands
+            .iter()
+            .filter(|(d, _, _)| quality == 0 || *d == 0 || *d <= quality)
+            .collect();
+        under.sort_by_key(|(_, s, _)| *s);
+        under
+            .last()
+            .map(|(_, _, id)| (*id).clone())
+            .or_else(|| {
+                let mut sorted: Vec<&(u32, u32, String)> = video_cands.iter().collect();
+                sorted.sort_by_key(|(d, _, _)| *d);
+                sorted.first().map(|(_, _, id)| (*id).clone())
+            })
+    };
+    let audio = audio_cands
+        .iter()
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, id)| id.clone());
+    (video, audio)
 }
 
 /// 下纯音频 m3u8，ffmpeg 合到视频文件里（-c copy，不重编码）。
@@ -189,7 +280,7 @@ pub async fn download_yt(
     if quality == 0 {
         println!("清晰度：不设限（拿最高）");
     } else {
-        println!("清晰度上限：{}p（--quality 可改，0 为不设限）", quality);
+        println!("清晰度上限：{}p（短边；--quality 可改，0 为不设限）", quality);
     }
     let out = tokio::process::Command::new("yt-dlp")
         .args(["-J", "--no-playlist", "--no-warnings", page_url])
@@ -275,39 +366,8 @@ pub async fn download_yt(
         }
     }
 
-    // 2. 音画合一的直链 → 自己的 engine（按上限挑清晰度）
-    let mut combined: Vec<(u32, u32, String)> = Vec::new(); // (score, height, url)
-    for f in &formats {
-        let url = match &f.url {
-            Some(u) => u,
-            None => continue,
-        };
-        // vcodec/acodec 没给（None）一般是直链文件，按音画合一算；
-        // 明确标 "none" 的才是纯视频轨/纯音频轨
-        let v = f.vcodec.as_deref().unwrap_or("unknown");
-        let a = f.acodec.as_deref().unwrap_or("unknown");
-        if v != "none" && a != "none" {
-            let h = f.height.unwrap_or(0);
-            let is_mp4 = f.ext.as_deref() == Some("mp4");
-            let score = h * 10 + if is_mp4 { 1 } else { 0 };
-            combined.push((score, h, url.clone()));
-        }
-    }
-    // 先按清晰度过滤再取最高分；都不满足上限就退回最低清晰度
-    let mut under: Vec<&(u32, u32, String)> = combined
-        .iter()
-        .filter(|(_, h, _)| quality == 0 || *h == 0 || *h <= quality)
-        .collect();
-    under.sort_by_key(|(s, _, _)| *s);
-    let best: Option<(u32, String)> = match under.last() {
-        Some((s, _, u)) => Some((*s, (*u).clone())),
-        None => {
-            let mut sorted: Vec<&(u32, u32, String)> = combined.iter().collect();
-            sorted.sort_by_key(|(_, h, _)| *h);
-            sorted.first().map(|(s, _, u)| (*s, (*u).clone()))
-        }
-    };
-    if let Some((_, url)) = best {
+    // 2. 音画合一的直链 → 自己的 engine（按短边上限挑）
+    if let Some(url) = pick_direct_combined(&formats, quality) {
         println!("解析到直链，走下载引擎：{}", url);
         let (lim, refill) = crate::limiter::make_limiter(limit)?;
         let (pb, cb) = match gui_cb.clone() {
@@ -328,15 +388,24 @@ pub async fn download_yt(
         return res;
     }
 
-    // 3. 只有分离音视频轨 → yt-dlp 自己下并合并（格式选择器同样按上限挑）
+    // 3. 只有分离音视频轨 → yt-dlp 自己下并合并
+    // 清晰度按短边算：yt-dlp 的选择器写不出“短边 ≤ 上限”（height<=1080 会把竖屏 1080x1920 漏掉，
+    // width<=1080 又会把横屏 1080p 漏掉），所以直接在 Rust 里按短边挑好 format_id 传进去。
     println!("只有分离音视频轨，让 yt-dlp 自己下载合并（调 ffmpeg）");
-    let format_sel = if quality == 0 {
-        "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b".to_string()
-    } else {
-        format!(
-            "bv*[height<={}][ext=mp4]+ba[ext=m4a]/b[height<={}][ext=mp4]/b[height<={}]",
-            quality, quality, quality
-        )
+    let (vid, aid) = pick_split_tracks(&formats, quality);
+    let format_sel = match (vid, aid) {
+        (Some(v), Some(a)) => format!("{}+{}", v, a),
+        (Some(v), None) => v,
+        (None, Some(a)) => a,
+        // 拿不到 format_id（基本不会）：退回老的选择器
+        (None, None) => if quality == 0 {
+            "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b".to_string()
+        } else {
+            format!(
+                "bv*[height<={}][ext=mp4]+ba[ext=m4a]/b[height<={}][ext=mp4]/b[height<={}]",
+                quality, quality, quality
+            )
+        },
     };
     let status = tokio::process::Command::new("yt-dlp")
         .args(["-f", &format_sel, "--merge-output-format", "mp4", "-o"])
@@ -355,19 +424,85 @@ pub async fn download_yt(
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_m3u8_video_audio, pick_under_cap, YtFormat};
+    use super::{pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, YtFormat};
 
     fn fmt(url: &str, height: Option<u32>, vcodec: &str, acodec: &str, abr: Option<f64>) -> YtFormat {
         YtFormat {
             url: Some(url.to_string()),
             ext: Some("mp4".to_string()),
+            width: None,
             height,
             vcodec: Some(vcodec.to_string()),
             acodec: Some(acodec.to_string()),
             protocol: Some("m3u8_native".to_string()),
+            format_id: None,
             tbr: None,
             abr,
         }
+    }
+
+    fn fmt_wh(url: &str, width: Option<u32>, height: Option<u32>, vcodec: &str, acodec: &str, format_id: &str) -> YtFormat {
+        YtFormat {
+            url: Some(url.to_string()),
+            ext: Some("mp4".to_string()),
+            width,
+            height,
+            vcodec: Some(vcodec.to_string()),
+            acodec: Some(acodec.to_string()),
+            protocol: Some("m3u8_native".to_string()),
+            format_id: Some(format_id.to_string()),
+            tbr: None,
+            abr: None,
+        }
+    }
+
+    #[test]
+    fn short_side_uses_min_dimension() {
+        // 横屏 1920x1080 和竖屏 1080x1920 都是 1080p
+        assert_eq!(short_side(&fmt_wh("a", Some(1920), Some(1080), "avc1", "mp4a", "1")), 1080);
+        assert_eq!(short_side(&fmt_wh("a", Some(1080), Some(1920), "avc1", "mp4a", "1")), 1080);
+        assert_eq!(short_side(&fmt_wh("a", Some(720), Some(1280), "avc1", "mp4a", "1")), 720);
+        // 一边没给按另一边算
+        assert_eq!(short_side(&fmt("a", Some(720), "avc1", "mp4a", None)), 720);
+        assert_eq!(short_side(&fmt_wh("a", None, None, "avc1", "mp4a", "1")), 0);
+    }
+
+    #[test]
+    fn portrait_m3u8_picks_1080_short_side() {
+        // 竖屏 Shorts：1080x1920 那档短边是 1080，上限 1080 就该拿它，不退到 854p
+        let fs = vec![
+            fmt_wh("v1080.m3u8", Some(1080), Some(1920), "avc1", "none", "137"),
+            fmt_wh("v720.m3u8", Some(720), Some(1280), "avc1", "none", "136"),
+            fmt_wh("a.m3u8", None, None, "none", "mp4a", "140"),
+        ];
+        let (v, a) = pick_m3u8_video_audio(&fs, 1080);
+        assert_eq!(v, Some((1080, "v1080.m3u8".to_string(), true)));
+        assert_eq!(a, Some("a.m3u8".to_string()));
+    }
+
+    #[test]
+    fn portrait_direct_combined_picks_short_side() {
+        let fs = vec![
+            fmt_wh("d1080.mp4", Some(1080), Some(1920), "avc1", "mp4a", "1"),
+            fmt_wh("d720.mp4", Some(720), Some(1280), "avc1", "mp4a", "2"),
+        ];
+        assert_eq!(pick_direct_combined(&fs, 1080), Some("d1080.mp4".to_string()));
+        assert_eq!(pick_direct_combined(&fs, 720), Some("d720.mp4".to_string()));
+    }
+
+    #[test]
+    fn split_tracks_picks_format_ids_by_short_side() {
+        // 分离轨：视频按短边挑 format_id，音频按码率挑
+        let mut v137 = fmt_wh("", Some(1080), Some(1920), "avc1", "none", "137");
+        v137.url = None;
+        let mut v136 = fmt_wh("", Some(720), Some(1280), "avc1", "none", "136");
+        v136.url = None;
+        let mut a140 = fmt_wh("", None, None, "none", "mp4a", "140");
+        a140.url = None;
+        a140.abr = Some(128.0);
+        let fs = vec![v137, v136, a140];
+        assert_eq!(pick_split_tracks(&fs, 1080), (Some("137".to_string()), Some("140".to_string())));
+        assert_eq!(pick_split_tracks(&fs, 720), (Some("136".to_string()), Some("140".to_string())));
     }
 
     #[test]

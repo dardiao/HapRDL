@@ -140,7 +140,7 @@ enum Command {
         threads: usize,
         #[arg(long)]
         limit: Option<String>,
-        /// 最高清晰度（高），默认 1080；0 为不设限，拿最高
+        /// 最高清晰度（短边），默认 1080；0 为不设限，拿最高
         #[arg(long, default_value_t = 1080)]
         quality: u32,
     },
@@ -153,7 +153,7 @@ enum Command {
         threads: usize,
         #[arg(long)]
         limit: Option<String>,
-        /// 最高清晰度（高），例 720；不填选最高
+        /// 最高清晰度（短边），例 720；不填选最高
         #[arg(long)]
         quality: Option<u32>,
     },
@@ -217,7 +217,7 @@ async fn run_download(url: &str, out: &PathBuf, threads: usize, limit: &Option<S
 
 async fn run_stream(url: &str, out: &PathBuf, threads: usize, limit: &Option<String>, quality: Option<u32>) -> Result<PathBuf> {
     println!("流媒体：{}", url);
-    println!("保存：{}  线程：{}  清晰度：{}", out.display(), threads, quality.map(|q| format!("≤{}p", q)).unwrap_or_else(|| "最高".to_string()));
+    println!("保存：{}  线程：{}  清晰度：{}", out.display(), threads, quality.map(|q| format!("≤{}p（短边）", q)).unwrap_or_else(|| "最高".to_string()));
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
