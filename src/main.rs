@@ -143,6 +143,9 @@ enum Command {
         /// 最高清晰度（短边），默认 1080；0 为不设限，拿最高
         #[arg(long, default_value_t = 1080)]
         quality: u32,
+        /// 用指定浏览器的登录 Cookie 解析：firefox / chromium / edge / chrome（浏览器要先登录 YouTube）
+        #[arg(long, value_name = "BROWSER")]
+        cookies_from_browser: Option<String>,
     },
     /// 下载流媒体：HLS (.m3u8) 或 DASH (.mpd)，并发拉分片后合并成 MP4
     Stream {
@@ -509,8 +512,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Serve { port }) => serve::run_serve(port).await,
-        Some(Command::Yt { url, output, threads, limit, quality }) => {
-            match yt::download_yt(&url, &output, threads, &limit, quality, None).await {
+        Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser }) => {
+            match yt::download_yt(&url, &output, threads, &limit, quality, cookies_from_browser, None).await {
                 Ok(p) => {
                     println!("完成：{}", p.display());
                     Ok(())

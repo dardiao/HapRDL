@@ -266,11 +266,20 @@ async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: 
 
 /// yt-dlp 解析页面：先用默认客户端；YouTube 弹“Sign in to confirm you're not a bot”
 /// 时换安卓客户端再试（安卓客户端常能绕过，但 SABR 实验可能只剩低清晰度）。
+/// cookies：Some("firefox") 这类 = 用那个浏览器的登录 Cookie 解析（浏览器要先登录 YouTube）；
+/// 注意：浏览器里登录了不等于 yt-dlp 能用——yt-dlp 是独立进程，读不到浏览器的登录状态，
+/// 必须显式传 Cookie 才行。
 /// 返回（JSON 文本，用的客户端：None=默认，Some("android")=安卓）。
-/// 注意：后面原生下载那档也要带同一个客户端参数，不然又会撞上验证。
-async fn fetch_yt_json(page_url: &str) -> Result<(Vec<u8>, Option<&'static str>)> {
+/// 注意：后面原生下载那档也要带同一个客户端参数和 Cookie，不然又会撞上验证。
+async fn fetch_yt_json(page_url: &str, cookies: Option<&str>) -> Result<(Vec<u8>, Option<&'static str>)> {
+    let mut base: Vec<String> = vec!["-J".to_string(), "--no-playlist".to_string(), "--no-warnings".to_string()];
+    if let Some(b) = cookies {
+        base.push("--cookies-from-browser".to_string());
+        base.push(b.to_string());
+    }
+    base.push(page_url.to_string());
     let out = tokio::process::Command::new("yt-dlp")
-        .args(["-J", "--no-playlist", "--no-warnings", page_url])
+        .args(&base)
         .output()
         .await
         .context("调 yt-dlp 失败")?;
@@ -282,8 +291,10 @@ async fn fetch_yt_json(page_url: &str) -> Result<(Vec<u8>, Option<&'static str>)
         return Err(anyhow!("yt-dlp 解析失败：{}", err.trim()));
     }
     println!("YouTube 要求验证登录，换安卓客户端再试（清晰度可能低一些）…");
+    let mut retry: Vec<String> = vec!["--extractor-args".to_string(), "youtube:player_client=android".to_string()];
+    retry.extend(base.iter().cloned());
     let out2 = tokio::process::Command::new("yt-dlp")
-        .args(["--extractor-args", "youtube:player_client=android", "-J", "--no-playlist", "--no-warnings", page_url])
+        .args(&retry)
         .output()
         .await
         .context("调 yt-dlp 失败")?;
@@ -292,7 +303,7 @@ async fn fetch_yt_json(page_url: &str) -> Result<(Vec<u8>, Option<&'static str>)
     }
     let err2 = String::from_utf8_lossy(&out2.stderr).into_owned();
     Err(anyhow!(
-        "yt-dlp 解析失败：{}（这个视频 YouTube 要求登录验证，安卓客户端也没绕过；可以浏览器登录 YouTube 后再试，或换个网络再试）",
+        "yt-dlp 解析失败：{}（这个视频 YouTube 要求登录验证，安卓客户端也没绕过；可以浏览器登录 YouTube 后用 Cookie 再试，或换个网络再试）",
         err2.trim()
     ))
 }
@@ -306,6 +317,7 @@ pub async fn download_yt(
     threads: usize,
     limit: &Option<String>,
     quality: u32,
+    cookies: Option<String>,
     progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
 ) -> Result<PathBuf> {
     check_ytdlp()?;
@@ -315,7 +327,10 @@ pub async fn download_yt(
     } else {
         println!("清晰度上限：{}p（短边；--quality 可改，0 为不设限）", quality);
     }
-    let (json, client) = fetch_yt_json(page_url).await?;
+    if let Some(b) = &cookies {
+        println!("用 {} 的登录 Cookie 解析（浏览器要先登录 YouTube）", b);
+    }
+    let (json, client) = fetch_yt_json(page_url, cookies.as_deref()).await?;
     let info: YtInfo = serde_json::from_slice(&json).context("yt-dlp 返回的 JSON 解析失败")?;
     let title = sanitize_filename(info.title.as_deref().unwrap_or("video"));
     let formats = info.formats.unwrap_or_default();
@@ -432,10 +447,13 @@ pub async fn download_yt(
             )
         },
     };
-    // 解析时换了客户端，这里也要带同一个，不然原生下载又会撞上验证
+    // 解析时换了客户端 / 用了 Cookie，这里也要带同一个，不然原生下载又会撞上验证
     let mut dl_cmd = tokio::process::Command::new("yt-dlp");
     if let Some(c) = client {
         dl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", c)]);
+    }
+    if let Some(b) = &cookies {
+        dl_cmd.args(["--cookies-from-browser", b]);
     }
     let status = dl_cmd
         .args(["-f", &format_sel, "--merge-output-format", "mp4", "-o"])

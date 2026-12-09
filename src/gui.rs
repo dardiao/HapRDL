@@ -48,25 +48,36 @@ struct ServeTaskJson {
     error: String,
 }
 
+/// 扩展安装可选的浏览器（GUI 下拉框和 Cookie 下拉框共用顺序）
+const EXT_BROWSERS: [&str; 4] = ["Chrome", "Edge", "Chromium", "Firefox"];
+/// Cookie 下拉框：0=不用，1..=4 对应 EXT_BROWSERS
+const COOKIE_BROWSERS: [&str; 5] = ["不用", "Chrome", "Edge", "Chromium", "Firefox"];
+
 pub struct DownloaderApp {
     url_input: String,
     out_input: String,
     threads: usize,
     limit_input: String,
     yt_page: bool, // 勾上 = 视频页面，走 yt-dlp 解析（rdl yt），不勾 = 直链/流媒体
+    cookie_browser: usize, // yt 模式用的登录 Cookie：0=不用，1=Chrome，2=Edge，3=Chromium，4=Firefox
+    ext_browser: usize,    // 装扩展时选的浏览器：下标对应 EXT_BROWSERS
     tasks: Arc<Mutex<Vec<GuiTask>>>,
     log: Arc<Mutex<Vec<String>>>,
     next_id: usize,
     serve_ok: Arc<Mutex<bool>>,
+    serve_local: Arc<Mutex<bool>>, // 本窗口已经点了“启动嗅探服务”
 }
 
 impl DownloaderApp {
-    pub fn new() -> Self {
+    pub fn new(ctx: egui::Context) -> Self {
         let tasks: Arc<Mutex<Vec<GuiTask>>> = Arc::new(Mutex::new(Vec::new()));
         let serve_ok = Arc::new(Mutex::new(false));
         // 后台轮询嗅探服务：把扩展抓到的任务合并进列表
         let tasks_poll = tasks.clone();
         let ok_poll = serve_ok.clone();
+        // 轮询线程改了状态要主动叫界面重画，不然 egui 只在有鼠标/键盘事件时才刷新，
+        // 点了“启动嗅探服务”后任务行会一直停在“启动中…”
+        let ctx_poll = ctx.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -85,9 +96,13 @@ impl DownloaderApp {
                         .await?;
                     resp.json::<Vec<ServeTaskJson>>().await
                 });
+                let was_ok = *ok_poll.lock().unwrap();
                 match res {
                     Ok(list) => {
                         *ok_poll.lock().unwrap() = true;
+                        if !was_ok {
+                            ctx_poll.request_repaint();
+                        }
                         let mut tasks = tasks_poll.lock().unwrap();
                         for s in list {
                             if let Some(t) = tasks.iter_mut().find(|t| t.sniffed && t.id == s.id as usize) {
@@ -111,6 +126,9 @@ impl DownloaderApp {
                     }
                     Err(_) => {
                         *ok_poll.lock().unwrap() = false;
+                        if was_ok {
+                            ctx_poll.request_repaint();
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_secs(2));
@@ -122,10 +140,99 @@ impl DownloaderApp {
             threads: 8,
             limit_input: String::new(),
             yt_page: false,
+            cookie_browser: 0,
+            ext_browser: 0,
             tasks,
             log: Arc::new(Mutex::new(vec!["就绪：填链接，点开始下载。".to_string()])),
             next_id: 1,
             serve_ok,
+            serve_local: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    /// 点一下就在本窗口里把嗅探服务跑起来（127.0.0.1:8472），关窗口即停；
+    /// 端口已被占用（已经跑了一个 rdl serve）就直接用现成的。
+    fn start_serve(&mut self) {
+        {
+            let mut started = self.serve_local.lock().unwrap();
+            if *started {
+                return;
+            }
+            *started = true;
+        }
+        self.log("正在启动嗅探服务（127.0.0.1:8472）…".to_string());
+        let local = self.serve_local.clone();
+        let log = self.log.clone();
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(r) => r,
+                Err(e) => {
+                    log.lock().unwrap().push(format!("嗅探服务启动失败：{}", e));
+                    *local.lock().unwrap() = false;
+                    return;
+                }
+            };
+            rt.block_on(async {
+                match crate::serve::run_serve(8472).await {
+                    Ok(()) => {}
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let mut log = log.lock().unwrap();
+                        if msg.contains("Address already in use") {
+                            log.push("8472 端口已被占用：可能已经跑了一个 rdl serve，直接用现成的就行。".to_string());
+                        } else {
+                            log.push(format!("嗅探服务启动失败：{}", e));
+                        }
+                        *local.lock().unwrap() = false;
+                    }
+                }
+            });
+        });
+    }
+
+    /// 浏览器不允许程序静默装扩展（防恶意软件），所以这里能做的是：
+    /// 打开 extension 文件夹 + 打开浏览器的扩展页，并把要点的三步写进日志，装好一次就行。
+    fn install_extension(&mut self) {
+        let browser = EXT_BROWSERS[self.ext_browser];
+        // extension 文件夹：可执行文件在 <项目>/target/release/rdl，扩展在 <项目>/extension
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let mut ext_dir = exe_dir
+            .as_ref()
+            .and_then(|d| d.parent().and_then(|t| t.parent()).map(|root| root.join("extension")));
+        if ext_dir.as_ref().map(|d| !d.join("manifest.json").exists()).unwrap_or(true) {
+            let cwd = std::env::current_dir().unwrap_or_default().join("extension");
+            if cwd.join("manifest.json").exists() {
+                ext_dir = Some(cwd);
+            }
+        }
+        let ext_dir = match ext_dir {
+            Some(d) if d.join("manifest.json").exists() => d,
+            _ => {
+                self.log("找不到 extension 文件夹：在解压出来的 rust-downloader 文件夹里才有，先确认解压位置。".to_string());
+                return;
+            }
+        };
+        // 1. 打开文件夹（访达），等下安装时要选它
+        open_path(&ext_dir);
+        // 2. 打开浏览器的扩展页
+        let (app, page) = match browser {
+            "Edge" => ("Microsoft Edge", "edge://extensions"),
+            "Chromium" => ("Chromium", "chrome://extensions"),
+            "Firefox" => ("Firefox", "about:debugging#/runtime/this-firefox"),
+            _ => ("Google Chrome", "chrome://extensions"),
+        };
+        let opened = open_app_url(app, page);
+        if !opened {
+            self.log(format!("没找到 {}（没装？），先装浏览器再点安装扩展。", browser));
+            return;
+        }
+        self.log(format!("已打开 {} 的扩展页和 extension 文件夹。", browser));
+        if browser == "Firefox" {
+            self.log("Firefox：点“临时载入附加组件”，选文件夹里的 manifest.json；注意 Firefox 重启后临时扩展会消失，要重装一次。".to_string());
+        } else {
+            self.log("三步：1. 扩展页右上角打开“开发者模式”；2. 点“加载已解压的扩展程序”，选刚才打开的 extension 文件夹；3. 扩展装好后，打开视频页面播一下，抓到的视频会出现在任务列表里。".to_string());
         }
     }
 
@@ -158,6 +265,18 @@ impl DownloaderApp {
         // 没填保存到 → 标题.mp4 存当前目录；填了文件夹 → 标题.mp4 存进去；
         // 填了完整文件路径 → 就用那个名字。
         let yt_page = self.yt_page;
+        // 登录 Cookie：只在视频页面模式下用；浏览器要先登录 YouTube。
+        // 注意：浏览器里登录了不等于 yt-dlp 能用——必须显式传 Cookie 才行。
+        let cookies: Option<String> = if yt_page && self.cookie_browser > 0 {
+            Some(COOKIE_BROWSERS[self.cookie_browser].to_lowercase())
+        } else {
+            None
+        };
+        if let Some(b) = &cookies {
+            if b != "firefox" {
+                self.log("提示：Chrome/Edge/Chromium 的 Cookie 要过系统钥匙串，可能会弹一次授权框，点“允许”。".to_string());
+            }
+        }
         let yt_out: Option<PathBuf> = if yt_page && !out_trimmed.is_empty() {
             Some(PathBuf::from(&out_trimmed))
         } else {
@@ -270,7 +389,7 @@ impl DownloaderApp {
                 let res = if yt_page {
                     // 视频页面：yt-dlp 解析，默认上限 1080p（和命令行 rdl yt 一样）；
                     // 进度回写到任务行（m3u8 / 直链两档有，yt-dlp 原生合并那档没有）
-                    yt::download_yt(&url, &yt_out, threads, &lim_opt, 1080, Some(cb.clone())).await
+                    yt::download_yt(&url, &yt_out, threads, &lim_opt, 1080, cookies, Some(cb.clone())).await
                 } else if is_stream {
                     stream::download_stream(&url, &out_path, threads, None, lim.clone(), cb)
                         .await
@@ -331,6 +450,43 @@ fn reveal_in_file_manager(path: &std::path::Path) {
     {
         let dir = path.parent().unwrap_or(std::path::Path::new("."));
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+/// 在文件管理器里打开一个文件夹（macOS 访达 / Windows 资源管理器 / Linux xdg-open）
+fn open_path(dir: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+/// 用指定浏览器打开一个网址；返回浏览器是否找到了（macOS 用 open -a，其它系统用默认浏览器）
+fn open_app_url(app: &str, url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-a", app, url])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
 }
 
@@ -399,6 +555,17 @@ impl eframe::App for DownloaderApp {
                 );
                 // 视频页面（YouTube、Shorts 等）勾这个走 yt-dlp 解析，不勾按直链下
                 ui.checkbox(&mut self.yt_page, "视频页面（yt-dlp 解析）");
+                // 登录 Cookie：只有勾了视频页面才有用；浏览器要先登录 YouTube
+                ui.label("Cookie：");
+                ui.add_enabled_ui(self.yt_page, |ui| {
+                    egui::ComboBox::from_id_salt("cookie_browser")
+                        .selected_text(COOKIE_BROWSERS[self.cookie_browser])
+                        .show_ui(ui, |ui| {
+                            for (i, b) in COOKIE_BROWSERS.iter().enumerate() {
+                                ui.selectable_value(&mut self.cookie_browser, i, *b);
+                            }
+                        });
+                });
                 if ui.button("开始下载").clicked() {
                     self.start_download();
                 }
@@ -409,13 +576,35 @@ impl eframe::App for DownloaderApp {
             });
             ui.separator();
             let serve_ok = *self.serve_ok.lock().unwrap();
+            let serve_local = *self.serve_local.lock().unwrap();
             ui.horizontal(|ui| {
                 ui.label("任务：");
                 if serve_ok {
                     ui.label("嗅探服务已连接（浏览器扩展抓到的视频会出现在这里）");
                 } else {
-                    ui.label("嗅探服务未启动（要抓浏览器视频，先跑 rdl serve）");
+                    if ui.add_enabled(!serve_local, egui::Button::new("启动嗅探服务")).clicked() {
+                        self.start_serve();
+                    }
+                    if serve_local {
+                        ui.label("嗅探服务启动中…（端口 8472，关窗口即停）");
+                    } else {
+                        ui.label("嗅探服务未启动（要抓浏览器视频，先点启动）");
+                    }
                 }
+            });
+            ui.horizontal(|ui| {
+                ui.label("浏览器扩展：");
+                egui::ComboBox::from_id_salt("ext_browser")
+                    .selected_text(EXT_BROWSERS[self.ext_browser])
+                    .show_ui(ui, |ui| {
+                        for (i, b) in EXT_BROWSERS.iter().enumerate() {
+                            ui.selectable_value(&mut self.ext_browser, i, *b);
+                        }
+                    });
+                if ui.button("安装扩展").clicked() {
+                    self.install_extension();
+                }
+                ui.label("点一下打开扩展页和文件夹，浏览器不让程序静默装扩展，装好一次就行。");
             });
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                 let tasks = self.tasks.lock().unwrap().clone();
@@ -528,7 +717,7 @@ pub fn run_gui() -> anyhow::Result<()> {
         options,
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(DownloaderApp::new()))
+            Ok(Box::new(DownloaderApp::new(cc.egui_ctx.clone())))
         }),
     )
     .map_err(|e| anyhow::anyhow!("GUI 启动失败：{}", e))

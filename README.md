@@ -1,6 +1,6 @@
 # Rust 下载器 — rdl V3（图形界面 + 视频嗅探）
 
-Rust 自研下载器，当前版本 0.6.8：图形界面 + 浏览器视频嗅探 + yt-dlp 解析（V2.1 的 HF、V2 的流媒体、V1.2 的限速 + 任务队列 + 分类归档都在）。
+Rust 自研下载器，当前版本 0.6.9：图形界面 + 浏览器视频嗅探 + yt-dlp 解析（V2.1 的 HF、V2 的流媒体、V1.2 的限速 + 任务队列 + 分类归档都在）。
 
 V3 改动：
 - GUI：`rdl gui` 打开 egui 下载管理器（填链接、线程、限速、任务列表、进度、日志），直链、流媒体、HF 链接都支持；轮询嗅探服务，扩展抓到的视频出现在同一个列表。中文显示：内嵌了思源黑体 SC 子集（`assets/NotoSansSC-subset.ttf`，7.4MB，生成方法见 `assets/README.md`）——egui 不认系统字体，它用的 ab_glyph 只读 TTF 读不了 .ttc/.otf，不内嵌中文全是方框
@@ -12,6 +12,7 @@ V3 改动：
 - 0.6.6 修了 `rdl yt` 下 YouTube 没声音的 bug：YouTube 的 HLS 是音视频分离的，视频 m3u8 只有画面，音频是另一个 m3u8，0.6.5 只下了视频那档。现在视频那档是纯视频时，会再下最好的纯音频 m3u8，ffmpeg 合在一起（-c copy，不重编码）；音画合一的 m3u8 不用另下音频。合失败、没装 ffmpeg 都只警告，视频文件本身还在
 - 0.6.7：清晰度上限改按短边算——横屏 1920x1080 和竖屏 1080x1920 都是 1080p。之前按高算，竖屏 1080p 那档（高 1920）超上限，Shorts 只能退到 854p。三条路都改了：m3u8 档、直链档、yt-dlp 原生合并档（这档 yt-dlp 的选择器写不出“短边 ≤ 上限”，所以直接在 Rust 里按短边挑好 format_id，用 `-f <视频>+<音频>` 传进去）；`rdl stream` 的 HLS 主播放列表和 DASH 选档也按短边算
 - 0.6.8：YouTube 弹“Sign in to confirm you're not a bot”时自动换安卓客户端再试（`--extractor-args youtube:player_client=android`），原生下载合并那档也带同一个客户端参数。安卓客户端常能绕过验证，但 SABR 实验可能只剩低清晰度（实测某视频安卓只剩 360p）。iOS 客户端实测不可用（同一视频直接报无格式），web_embedded 需要装 deno 才能解 n 挑战，都没接。两边都失败时报错里会提示：浏览器登录 YouTube 后再试，或换个网络再试
+- 0.6.9：GUI 任务行加了“启动嗅探服务”按钮，点一下就在窗口里把 `rdl serve` 跑起来（127.0.0.1:8472，关窗口即停）；端口已被占用就直接用现成的。加了“浏览器扩展”行：选浏览器 + 点“安装扩展”，自动打开 extension 文件夹和浏览器的扩展页，并把要点的三步写进日志——浏览器不允许程序静默装扩展，所以这一步要点一下鼠标，装好一次就行；Firefox 是临时载入，重启后要重装。还加了 Cookie：命令行 `rdl yt --cookies-from-browser firefox|chromium|edge|chrome`，GUI 视频页面模式下有个 Cookie 下拉框。注意：浏览器里登录了 YouTube 不等于 yt-dlp 能用，yt-dlp 是独立进程，必须显式传 Cookie 才行；Chrome/Edge/Chromium 的 Cookie 要过系统钥匙串，可能会弹一次授权框
 - 0.6.3：下载站的链接本身没文件名时（比如 `/1109824?module=download…`），改用服务器响应头 `Content-Disposition` 里的真名（比如 `xxx.exe`），支持 `filename=` 和中文的 `filename*=UTF-8''…` 两种写法；GUI、命令行直接下载、`rdl serve` 三条路都用。用户自己填了完整文件路径时不改动，以用户为准
 - 0.6.4：服务器连文件名也不给时，下完按文件头魔数自动补后缀——没后缀的文件才补，认得出才补：MZ→exe、%PDF→pdf、PK→zip、PNG/JPG/GIF/WEBP、ftyp→mp4、gz/7z/rar/tar；已有后缀的不动，认不出的也不动（比如纯文本）。GUI 任务列表和日志、命令行完成行都会显示补完后的名字
 - 嗅探：`rdl serve` 起本地服务（只绑 127.0.0.1:8472），`extension/` 是 Chrome 扩展：抓 `.m3u8`/`.mpd`/`.mp4` 链接，点下载发给本机服务，文件存 `~/Downloads`
