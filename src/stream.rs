@@ -99,7 +99,7 @@ async fn fetch_bytes(client: &Client, url: &str, limiter: &Option<Arc<RateLimite
     Err(last_err.unwrap_or_else(|| anyhow!("下载失败：{}", url)))
 }
 
-fn ffmpeg_available() -> bool {
+pub(crate) fn ffmpeg_available() -> bool {
     std::process::Command::new("ffmpeg")
         .arg("-version")
         .stdout(std::process::Stdio::null())

@@ -13,6 +13,7 @@
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
 struct YtInfo {
@@ -28,6 +29,8 @@ struct YtFormat {
     vcodec: Option<String>,
     acodec: Option<String>,
     protocol: Option<String>,
+    tbr: Option<f64>,
+    abr: Option<f64>,
 }
 
 fn check_ytdlp() -> Result<()> {
@@ -79,12 +82,107 @@ fn pick_under_cap(cands: &[(u32, String)], quality: u32) -> Option<(u32, String)
     sorted.first().map(|c| (*c).clone())
 }
 
+/// 从 yt-dlp 的 formats 里挑 m3u8：返回（视频那档（高，地址，是否纯视频），纯音频 m3u8 地址）。
+/// video_only 为真时，调用方还要再下音频那档并合并，不然下到的是没声音的文件。
+/// 音画合一的 m3u8（vcodec/acodec 都有，或没给）不用另下音频；纯音频按 abr/tbr 挑最高的。
+fn pick_m3u8_video_audio(formats: &[YtFormat], quality: u32) -> (Option<(u32, String, bool)>, Option<String>) {
+    let mut video_cands: Vec<(u32, String, bool)> = Vec::new(); // (height, url, video_only)
+    let mut audio_cands: Vec<(f64, String)> = Vec::new(); // (abr/tbr, url) 纯音频
+    for f in formats {
+        let proto = f.protocol.as_deref().unwrap_or("");
+        let url = match &f.url {
+            Some(u) => u.clone(),
+            None => continue,
+        };
+        if !proto.contains("m3u8") && !url.contains(".m3u8") {
+            continue;
+        }
+        let v = f.vcodec.as_deref().unwrap_or("unknown");
+        let a = f.acodec.as_deref().unwrap_or("unknown");
+        if v == "none" && a != "none" {
+            audio_cands.push((f.abr.or(f.tbr).unwrap_or(0.0), url));
+        } else {
+            // 纯视频（a == "none"）或音画合一（a 有值或没给）
+            video_cands.push((f.height.unwrap_or(0), url, a == "none"));
+        }
+    }
+    let pairs: Vec<(u32, String)> = video_cands.iter().map(|(h, u, _)| (*h, u.clone())).collect();
+    let picked = pick_under_cap(&pairs, quality).and_then(|(h, u)| {
+        video_cands
+            .iter()
+            .find(|(_, uu, _)| *uu == u)
+            .map(|(_, _, vo)| (h, u, *vo))
+    });
+    let audio = audio_cands
+        .iter()
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, u)| u.clone());
+    (picked, audio)
+}
+
+/// 下纯音频 m3u8，ffmpeg 合到视频文件里（-c copy，不重编码）。
+/// 合失败、音频下失败、没装 ffmpeg 都只警告，不让整个下载失败——视频文件本身还在。
+async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: usize, limit: &Option<String>) {
+    println!("这个 m3u8 只有画面，正在下音频再合并…");
+    if !crate::stream::ffmpeg_available() {
+        println!("没装 ffmpeg，合不了音视频：视频文件已在 {}（只有画面）", out_file.display());
+        return;
+    }
+    let stem = out_file
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "video".to_string());
+    let audio_tmp = out_file.with_file_name(format!(".{}-audio-tmp.mp4", stem));
+    let merged_tmp = out_file.with_file_name(format!(".{}-merged-tmp.mp4", stem));
+    let noop: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
+    let res = (|| async {
+        let (lim, refill) = crate::limiter::make_limiter(limit)?;
+        let r = crate::stream::download_stream(audio_url, &audio_tmp, threads, None, lim.clone(), noop).await;
+        if let Some(h) = refill {
+            h.abort();
+        }
+        r
+    })()
+    .await;
+    if let Err(e) = res {
+        println!("音频下载失败（{}），留下的只有画面：{}", e, out_file.display());
+        let _ = std::fs::remove_file(&audio_tmp);
+        return;
+    }
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(out_file)
+        .arg("-i")
+        .arg(&audio_tmp)
+        .args(["-c", "copy", "-map", "0:v:0", "-map", "1:a:0"])
+        .arg(&merged_tmp)
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            if std::fs::rename(&merged_tmp, out_file).is_ok() {
+                println!("音视频已合并");
+            } else {
+                println!("合并好了但改不回原名，合并后的文件在 {}", merged_tmp.display());
+            }
+            let _ = std::fs::remove_file(&audio_tmp);
+        }
+        _ => {
+            println!("ffmpeg 合并失败，留下的只有画面：{}（音频临时文件在 {}）", out_file.display(), audio_tmp.display());
+            let _ = std::fs::remove_file(&merged_tmp);
+        }
+    }
+}
+
+/// progress：有就把下载进度回写给调用方（GUI 的任务行就靠它刷进度条）；
+/// 不填就用空回调，命令行照常用 indicatif 的进度条。
+/// 注意：只有 m3u8 / 直链这两档有进度，yt-dlp 原生下载合并那档没有。
 pub async fn download_yt(
     page_url: &str,
     output: &Option<PathBuf>,
     threads: usize,
     limit: &Option<String>,
     quality: u32,
+    progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
 ) -> Result<PathBuf> {
     check_ytdlp()?;
     println!("解析：{}", page_url);
@@ -108,6 +206,8 @@ pub async fn download_yt(
     if formats.is_empty() {
         return Err(anyhow!("这个页面没找到可下载的视频格式"));
     }
+    // GUI 传了进度回调就用它的；命令行没传，各档里现建 indicatif 进度条自己的回调
+    let gui_cb = progress;
     let out_dir = match output {
         Some(p) if p.is_dir() => p.clone(),
         _ => PathBuf::from("."),
@@ -118,29 +218,39 @@ pub async fn download_yt(
     };
 
     // 1. m3u8 主播放列表 → 自己的 stream 引擎（按上限挑清晰度）
-    let mut m3u8_cands: Vec<(u32, String)> = Vec::new();
-    for f in &formats {
-        let proto = f.protocol.as_deref().unwrap_or("");
-        let url = match &f.url {
-            Some(u) => u,
-            None => continue,
-        };
-        if proto.contains("m3u8") || url.contains(".m3u8") {
-            m3u8_cands.push((f.height.unwrap_or(0), url.clone()));
-        }
-    }
-    if let Some((h, url)) = pick_under_cap(&m3u8_cands, quality) {
+    // YouTube 的 HLS 是音视频分离的：视频 m3u8 只有画面，音频是另一个 m3u8；
+    // 只下视频那档就会没声音——视频那档是纯视频时，再下最好的纯音频 m3u8，ffmpeg 合在一起。
+    // 音画合一的 m3u8（比如 Mux 测试流）不用另下音频。
+    let (picked_video, audio_url) = pick_m3u8_video_audio(&formats, quality);
+    if let Some((h, url, video_only)) = picked_video {
         println!("解析到 m3u8（{}p），走流媒体引擎", h);
         let (lim, refill) = crate::limiter::make_limiter(limit)?;
-        let (pb, cb) = crate::progress::new_stream_bar();
+        let (pb, cb) = match gui_cb.clone() {
+            Some(g) => (None, g),
+            None => {
+                let (pb, c) = crate::progress::new_stream_bar();
+                (Some(pb), c)
+            }
+        };
         let cap = if quality == 0 { None } else { Some(quality) };
         let res = crate::stream::download_stream(&url, &out_file, threads, cap, lim.clone(), cb).await;
-        if res.is_ok() { pb.finish_with_message("完成"); } else { pb.abandon_with_message("失败"); }
+        if let Some(pb) = pb {
+            if res.is_ok() { pb.finish_with_message("完成"); } else { pb.abandon_with_message("失败"); }
+        }
         if let Some(handle) = refill {
             handle.abort();
         }
         match res {
-            Ok(_) => return Ok(out_file),
+            Ok(_) => {
+                // 纯视频 + 有音频 m3u8：下音频并合并；合失败不报错，留视频文件并明说
+                if video_only {
+                    match audio_url {
+                        Some(au) => merge_m3u8_audio(&au, &out_file, threads, limit).await,
+                        None => println!("这个视频的 m3u8 没找到音频轨，下到的是只有画面的文件"),
+                    }
+                }
+                return Ok(out_file);
+            }
             // YouTube 的 HLS 是 fMP4 分片（#EXT-X-MAP），流媒体引擎下不了：
             // 不报错退出，改走下面的直链 / yt-dlp 原生下载
             Err(e) if e.to_string().contains("fMP4") => {
@@ -200,10 +310,18 @@ pub async fn download_yt(
     if let Some((_, url)) = best {
         println!("解析到直链，走下载引擎：{}", url);
         let (lim, refill) = crate::limiter::make_limiter(limit)?;
-        let (pb, cb) = crate::progress::new_progress_bar();
+        let (pb, cb) = match gui_cb.clone() {
+            Some(g) => (None, g),
+            None => {
+                let (pb, c) = crate::progress::new_progress_bar();
+                (Some(pb), c)
+            }
+        };
         let auth = if crate::hf::is_hf_url(&url) { crate::hf::token() } else { None };
         let res = crate::engine::download(&url, &out_file, threads, cb, lim.clone(), auth.as_deref()).await;
-        if res.is_ok() { pb.finish_with_message("完成"); } else { pb.abandon_with_message("失败"); }
+        if let Some(pb) = pb {
+            if res.is_ok() { pb.finish_with_message("完成"); } else { pb.abandon_with_message("失败"); }
+        }
         if let Some(handle) = refill {
             handle.abort();
         }
@@ -237,7 +355,58 @@ pub async fn download_yt(
 
 #[cfg(test)]
 mod tests {
-    use super::pick_under_cap;
+    use super::{pick_m3u8_video_audio, pick_under_cap, YtFormat};
+
+    fn fmt(url: &str, height: Option<u32>, vcodec: &str, acodec: &str, abr: Option<f64>) -> YtFormat {
+        YtFormat {
+            url: Some(url.to_string()),
+            ext: Some("mp4".to_string()),
+            height,
+            vcodec: Some(vcodec.to_string()),
+            acodec: Some(acodec.to_string()),
+            protocol: Some("m3u8_native".to_string()),
+            tbr: None,
+            abr,
+        }
+    }
+
+    #[test]
+    fn split_av_picks_video_and_best_audio() {
+        // YouTube 式：视频 m3u8 纯画面 + 两档纯音频
+        let fs = vec![
+            fmt("v854.m3u8", Some(854), "avc1", "none", None),
+            fmt("a128.m3u8", None, "none", "mp4a", Some(128.0)),
+            fmt("a64.m3u8", None, "none", "mp4a", Some(64.0)),
+        ];
+        let (v, a) = pick_m3u8_video_audio(&fs, 1080);
+        assert_eq!(v, Some((854, "v854.m3u8".to_string(), true)));
+        assert_eq!(a, Some("a128.m3u8".to_string()));
+    }
+
+    #[test]
+    fn combined_m3u8_needs_no_audio() {
+        // Mux 式：音画合一的 m3u8，不用另下音频
+        let fs = vec![fmt("c720.m3u8", Some(720), "avc1", "mp4a", None)];
+        let (v, a) = pick_m3u8_video_audio(&fs, 1080);
+        assert_eq!(v, Some((720, "c720.m3u8".to_string(), false)));
+        assert_eq!(a, None);
+    }
+
+    #[test]
+    fn video_only_without_audio_track() {
+        let fs = vec![fmt("v480.m3u8", Some(480), "avc1", "none", None)];
+        let (v, a) = pick_m3u8_video_audio(&fs, 1080);
+        assert_eq!(v, Some((480, "v480.m3u8".to_string(), true)));
+        assert_eq!(a, None);
+    }
+
+    #[test]
+    fn audio_only_alone_is_not_a_video() {
+        let fs = vec![fmt("a128.m3u8", None, "none", "mp4a", Some(128.0))];
+        let (v, a) = pick_m3u8_video_audio(&fs, 1080);
+        assert_eq!(v, None);
+        assert_eq!(a, Some("a128.m3u8".to_string()));
+    }
 
     fn cands() -> Vec<(u32, String)> {
         vec![

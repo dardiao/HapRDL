@@ -3,6 +3,8 @@
 //! `rdl gui` 打开一个窗口：填链接 → 开始下载 → 看进度/速度。
 //! 下载跑在后台线程（每个任务一个 tokio runtime），进度通过共享状态
 //! 回写到界面。直链、.m3u8/.mpd 流媒体、HF 链接都支持，和命令行走同一套引擎。
+//! 勾上“视频页面”就是 `rdl yt`：用 yt-dlp 解析 YouTube 之类的视频页面再下，
+//! 上限默认 1080p（和命令行一样）；m3u8 / 直链两档有进度条，yt-dlp 原生合并那档没有。
 //! 另外每 2 秒轮询一次本地嗅探服务（`rdl serve`，127.0.0.1:8472），
 //! 浏览器扩展抓到的视频会出现在同一个列表里。
 
@@ -12,6 +14,7 @@ use crate::limiter::make_limiter;
 use crate::progress::{fmt_speed, human_size};
 use crate::queue::filename_from_url;
 use crate::stream;
+use crate::yt;
 use eframe::egui;
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -50,6 +53,7 @@ pub struct DownloaderApp {
     out_input: String,
     threads: usize,
     limit_input: String,
+    yt_page: bool, // 勾上 = 视频页面，走 yt-dlp 解析（rdl yt），不勾 = 直链/流媒体
     tasks: Arc<Mutex<Vec<GuiTask>>>,
     log: Arc<Mutex<Vec<String>>>,
     next_id: usize,
@@ -117,6 +121,7 @@ impl DownloaderApp {
             out_input: String::new(),
             threads: 8,
             limit_input: String::new(),
+            yt_page: false,
             tasks,
             log: Arc::new(Mutex::new(vec!["就绪：填链接，点开始下载。".to_string()])),
             next_id: 1,
@@ -149,6 +154,15 @@ impl DownloaderApp {
             && (PathBuf::from(&out_trimmed).is_dir()
                 || out_trimmed.ends_with('/') || out_trimmed.ends_with('\\'));
         let name_derived = out_trimmed.is_empty() || out_is_dir;
+        // 视频页面：文件名由 yt-dlp 按视频标题定，不按链接拼。
+        // 没填保存到 → 标题.mp4 存当前目录；填了文件夹 → 标题.mp4 存进去；
+        // 填了完整文件路径 → 就用那个名字。
+        let yt_page = self.yt_page;
+        let yt_out: Option<PathBuf> = if yt_page && !out_trimmed.is_empty() {
+            Some(PathBuf::from(&out_trimmed))
+        } else {
+            None
+        };
         let out = if name_derived {
             let mut name = filename_from_url(&url);
             if stream::is_stream_url(&url) {
@@ -217,7 +231,8 @@ impl DownloaderApp {
                 let auth = if is_hf { hf::token() } else { None };
                 // 文件名是程序自己拼的（没填保存到，或填的是文件夹）：
                 // 问服务器要 Content-Disposition 里的真名，比如链接 /1109824?… 实际是 xxx.exe
-                if !is_stream && name_derived {
+                // 视频页面不问这个，文件名由 yt-dlp 按视频标题定
+                if !yt_page && !is_stream && name_derived {
                     if let Some(suggested) = engine::suggested_filename(&url, auth.as_deref()).await {
                         let cur = out_path
                             .file_name()
@@ -252,7 +267,11 @@ impl DownloaderApp {
                     }
                     let _ = start;
                 });
-                let res = if is_stream {
+                let res = if yt_page {
+                    // 视频页面：yt-dlp 解析，默认上限 1080p（和命令行 rdl yt 一样）；
+                    // 进度回写到任务行（m3u8 / 直链两档有，yt-dlp 原生合并那档没有）
+                    yt::download_yt(&url, &yt_out, threads, &lim_opt, 1080, Some(cb.clone())).await
+                } else if is_stream {
                     stream::download_stream(&url, &out_path, threads, None, lim.clone(), cb)
                         .await
                         .map(|_| out_path.clone())
@@ -347,7 +366,11 @@ impl eframe::App for DownloaderApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("下载链接：");
-                ui.add(egui::TextEdit::singleline(&mut self.url_input).desired_width(f32::INFINITY));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.url_input)
+                        .hint_text("直链、m3u8，或 YouTube 等视频页面（视频页面要勾下面的选项）")
+                        .desired_width(f32::INFINITY),
+                );
             });
             ui.horizontal(|ui| {
                 ui.label("保存到：");
@@ -374,6 +397,8 @@ impl eframe::App for DownloaderApp {
                         .hint_text("例 2M，不填不限速")
                         .desired_width(80.0),
                 );
+                // 视频页面（YouTube、Shorts 等）勾这个走 yt-dlp 解析，不勾按直链下
+                ui.checkbox(&mut self.yt_page, "视频页面（yt-dlp 解析）");
                 if ui.button("开始下载").clicked() {
                     self.start_download();
                 }

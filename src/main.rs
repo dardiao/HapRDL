@@ -510,7 +510,7 @@ async fn main() -> Result<()> {
         }
         Some(Command::Serve { port }) => serve::run_serve(port).await,
         Some(Command::Yt { url, output, threads, limit, quality }) => {
-            match yt::download_yt(&url, &output, threads, &limit, quality).await {
+            match yt::download_yt(&url, &output, threads, &limit, quality, None).await {
                 Ok(p) => {
                     println!("完成：{}", p.display());
                     Ok(())
