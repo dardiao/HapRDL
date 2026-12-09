@@ -120,6 +120,8 @@ rdl gui
 
 # 嗅探服务（浏览器扩展用，先跑这个再装扩展）
 rdl serve
+# Mac 上也可以双击 run-serve.command 启动：没编译过会自动先编译，
+# 服务已经在跑时会提示，不会重复起一个；窗口开着服务就在跑
 
 # 解析页面后下载
 rdl yt https://www.youtube.com/watch?v=aqz-KE-bpKQ
