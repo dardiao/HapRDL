@@ -1,6 +1,6 @@
 [package]
 name = "haprdl"
-version = "0.7.6"
+version = "0.7.7"
 edition = "2021"
 description = "HapRDL：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
 license = "MIT"

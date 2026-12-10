@@ -36,10 +36,18 @@ jobs:
           cp target/release/haprdl "HapRDL.app/Contents/MacOS/haprdl"
           # 主程序是启动器脚本（带 gui 参数开界面；haprdl 不带参数只打印用法就退出，
           # 直接当主程序的话双击 .app 会闪退一样没反应）
-          cp assets/launch-gui.sh "HapRDL.app/Contents/MacOS/HapRDL"
+          # 注意：启动器在包里的名字必须是 HapRDL-launcher，不能叫 HapRDL——
+          # macOS 默认是大小写不敏感的文件系统，HapRDL 和 haprdl 是同一个文件，
+          # 0.7.6 就是这么把 16MB 的二进制盖成了 361 字节的脚本，整个 macOS 包废了；
+          # Linux 上两个名字能共存，所以本地验证没发现，CI 上必须加下面的大小校验。
+          cp assets/launch-gui.sh "HapRDL.app/Contents/MacOS/HapRDL-launcher"
           cp assets/HapRDL.icns "HapRDL.app/Contents/Resources/HapRDL.icns"
           sed "s/__VERSION__/$VER/g" assets/Info.plist > "HapRDL.app/Contents/Info.plist"
-          chmod +x "HapRDL.app/Contents/MacOS/HapRDL" "HapRDL.app/Contents/MacOS/haprdl"
+          chmod +x "HapRDL.app/Contents/MacOS/HapRDL-launcher" "HapRDL.app/Contents/MacOS/haprdl"
+          # 校验：二进制必须在且大于 1MB，启动器必须在；否则直接失败，别再发一个空壳包
+          BIN_SIZE=$(stat -f%z "HapRDL.app/Contents/MacOS/haprdl")
+          test -f "HapRDL.app/Contents/MacOS/HapRDL-launcher"
+          test "$BIN_SIZE" -gt 1000000
           mkdir -p "HapRDL-$VER"
           cp -R "HapRDL.app" "HapRDL-$VER/HapRDL.app"
           cp -R extension "HapRDL-$VER/extension"
