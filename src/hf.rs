@@ -59,7 +59,7 @@ fn api_client(token: Option<&str>) -> Result<Client> {
         );
     }
     Client::builder()
-        .user_agent("HapRDL/0.6.5")
+        .user_agent(crate::engine::DEFAULT_UA)
         .default_headers(headers)
         .build()
         .map_err(|e| anyhow!("{}", e))

@@ -198,9 +198,12 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// 默认 User-Agent（GUI 设置里可以改）
+pub const DEFAULT_UA: &str = "HapRDL/0.8.0";
+
 /// 向服务器要 Content-Disposition 里的文件名：先 HEAD，拿不到再 GET Range 0-0。
 /// 很多下载站的链接本身没文件名（比如 /1109824?module=download…），真名只在响应头里。
-pub async fn suggested_filename(url: &str, auth: Option<&str>) -> Option<String> {
+pub async fn suggested_filename(url: &str, auth: Option<&str>, ua: Option<&str>) -> Option<String> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = auth {
         if let Ok(v) = format!("Bearer {}", token).parse() {
@@ -208,7 +211,7 @@ pub async fn suggested_filename(url: &str, auth: Option<&str>) -> Option<String>
         }
     }
     let client = Client::builder()
-        .user_agent("HapRDL/0.6.5")
+        .user_agent(ua.unwrap_or(DEFAULT_UA))
         .default_headers(headers)
         .build()
         .ok()?;
@@ -371,6 +374,7 @@ pub async fn download(
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
     limiter: Option<Arc<RateLimiter>>,
     auth: Option<&str>,
+    ua: Option<&str>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PathBuf> {
     let mut headers = reqwest::header::HeaderMap::new();
@@ -382,7 +386,7 @@ pub async fn download(
         );
     }
     let client = Client::builder()
-        .user_agent("HapRDL/0.6.5")
+        .user_agent(ua.unwrap_or(DEFAULT_UA))
         .default_headers(headers)
         .build()?;
     let (total, range_ok, _name) = probe(&client, url).await?;
@@ -678,7 +682,7 @@ mod tests {
                 cancel_cb.store(true, Ordering::Relaxed);
             }
         });
-        let r = download(&url, &out, 4, cb, None, None, Some(cancel)).await;
+        let r = download(&url, &out, 4, cb, None, None, None, Some(cancel)).await;
         assert!(r.is_err(), "取消后 download 应该返回 Err");
         // .part 是预分配满大小的，看长度没用；断点状态在 .json 里
         let state = TaskState::load(&out).expect("断点 .json 应该还在");
@@ -686,7 +690,7 @@ mod tests {
         assert!(got > 0 && got < 20 * 1024 * 1024, "断点状态应该是没下完的部分，实际 {}", got);
 
         // 不取消重跑：从断点续传，下完内容一致
-        let r2 = download(&url, &out, 4, noop_cb(), None, None, None).await;
+        let r2 = download(&url, &out, 4, noop_cb(), None, None, None, None).await;
         assert!(r2.is_ok(), "续传应该成功：{:?}", r2.err());
         let got = std::fs::read(&out).unwrap();
         assert_eq!(got, data, "续传后的文件内容必须和源文件一致");
@@ -709,7 +713,7 @@ mod tests {
                 cancel_cb.store(true, Ordering::Relaxed);
             }
         });
-        let r = download(&url, &out, 1, cb, None, None, Some(cancel)).await;
+        let r = download(&url, &out, 1, cb, None, None, None, Some(cancel)).await;
         assert!(r.is_err(), "单线程取消后也应该返回 Err");
         assert!(!out.exists(), "单线程取消后成品文件不应该出现");
         let _ = std::fs::remove_dir_all(&dir);

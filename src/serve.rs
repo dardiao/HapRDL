@@ -101,7 +101,7 @@ async fn handle_sniff(State(state): State<AppState>, Json(req): Json<SniffReq>) 
     // 没标题且不是流媒体：问服务器要 Content-Disposition 里的真名（比如 xxx.exe）
     if req.title.is_none() && !stream::is_stream_url(&url) {
         let auth = if crate::hf::is_hf_url(&url) { crate::hf::token() } else { None };
-        if let Some(suggested) = crate::engine::suggested_filename(&url, auth.as_deref()).await {
+        if let Some(suggested) = crate::engine::suggested_filename(&url, auth.as_deref(), None).await {
             if suggested != name {
                 name = suggested;
             }
@@ -172,11 +172,11 @@ async fn handle_sniff(State(state): State<AppState>, Json(req): Json<SniffReq>) 
             let attempts = crate::yt::cookie_attempts(&crate::yt::load_settings());
             crate::yt::download_yt(&url, &Some(downloads_dir()), 8, &None, 1080, attempts, Some(cb.clone()), None).await
         } else if is_stream {
-            stream::download_stream(&url, &out, threads, None, None, cb, None)
+            stream::download_stream(&url, &out, threads, None, None, cb, None, None)
                 .await
                 .map(|_| out.clone())
         } else {
-            engine::download(&url, &out, threads, cb, None, auth.as_deref(), None).await
+            engine::download(&url, &out, threads, cb, None, auth.as_deref(), None, None).await
         };
         match res {
             Ok(p) => {

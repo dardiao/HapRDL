@@ -68,7 +68,6 @@ fn resolve(base: &str, rel: &str) -> String {
 async fn fetch_text(client: &Client, url: &str) -> Result<String> {
     let resp = client
         .get(url)
-        .header("User-Agent", "HapRDL/0.6.5")
         .send()
         .await
         .with_context(|| format!("拉播放列表失败：{}", url))?;
@@ -633,10 +632,11 @@ pub async fn download_stream(
     quality: Option<u32>,
     limiter: Option<Arc<RateLimiter>>,
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ua: Option<&str>,
     cancel: CancelFlag,
 ) -> Result<PathBuf> {
     let client = Client::builder()
-        .user_agent("HapRDL/0.7.9")
+        .user_agent(ua.unwrap_or(crate::engine::DEFAULT_UA))
         .build()?;
     let base = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if base.ends_with(".m3u8") {

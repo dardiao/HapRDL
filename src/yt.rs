@@ -83,6 +83,14 @@ fn check_ytdlp() -> Result<()> {
     }
 }
 
+/// 下载目录分类：名字/目录/后缀列表（逗号分隔）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CategorySetting {
+    pub name: String,
+    pub dir: String,
+    pub suffixes: String,
+}
+
 /// 应用设置（韬侠的 Cookie 策略 + 界面偏好，存在 ~/.haprdl/settings.json，
 /// GUI、serve、命令行共用，设一次就不用再管）：
 /// - strategy "auto"（默认）：先无 Cookie 直连，被拦截时依次试浏览器
@@ -112,6 +120,104 @@ pub struct AppSettings {
     /// 启动 GUI 时自动检查更新（默认开；关了也能在任务行点“检查更新”手动查）
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
+    /// 界面主题：follow（跟随系统）/ light / dark
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// 主题色下标 0..8（绿/红/玫红/橙/青/蓝/琥珀/紫），默认 0 绿
+    #[serde(default)]
+    pub theme_color: usize,
+    /// 按文件类型自动分类到子目录
+    #[serde(default)]
+    pub auto_classify: bool,
+    /// 下载目录分类（空 = 用默认四类）
+    #[serde(default)]
+    pub categories: Vec<CategorySetting>,
+    /// 同时下载的最大任务数
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+    /// 排队的任务按空位自动开跑
+    #[serde(default)]
+    pub auto_resume: bool,
+    /// HTTP 下载用的 User-Agent
+    #[serde(default = "default_user_agent")]
+    pub user_agent: String,
+    /// 下完自动解压 .zip
+    #[serde(default)]
+    pub auto_unzip: bool,
+    /// 无限重试（关 = 按最大重试次数）
+    #[serde(default)]
+    pub infinite_retry: bool,
+    /// 每个任务的最大重试次数
+    #[serde(default = "default_max_retries")]
+    pub max_retries: usize,
+    /// 新任务默认直接下载（跳过解析立即创建）
+    #[serde(default)]
+    pub default_direct: bool,
+    /// 下载时显示进度弹窗
+    #[serde(default = "default_true")]
+    pub show_progress_popup: bool,
+    /// 任务完成/失败时发桌面通知
+    #[serde(default = "default_true")]
+    pub desktop_notify: bool,
+}
+
+fn default_theme() -> String {
+    "follow".to_string()
+}
+
+fn default_max_concurrent() -> usize {
+    5
+}
+
+fn default_max_retries() -> usize {
+    5
+}
+
+fn default_user_agent() -> String {
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string()
+}
+
+/// 默认四类下载目录（照 Gopeed 的分类）：音乐/视频/文档/程序
+pub fn default_categories() -> Vec<CategorySetting> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    vec![
+        CategorySetting {
+            name: "音乐".to_string(),
+            dir: format!("{home}/Downloads/Music"),
+            suffixes: "mp3, flac, wav, aac, ogg, m4a, wma, ape".to_string(),
+        },
+        CategorySetting {
+            name: "视频".to_string(),
+            dir: format!("{home}/Downloads/Video"),
+            suffixes: "mp4, mkv, avi, mov, wmv, flv, webm, m4v, mpg, mpeg, 3gp".to_string(),
+        },
+        CategorySetting {
+            name: "文档".to_string(),
+            dir: format!("{home}/Downloads/Document"),
+            suffixes: "pdf, doc, docx, xls, xlsx, ppt, pptx, txt, md, csv, epub, rtf".to_string(),
+        },
+        CategorySetting {
+            name: "程序".to_string(),
+            dir: format!("{home}/Downloads/Program"),
+            suffixes: "exe, msi, msix, apk, dmg, deb, rpm, pkg, appimage".to_string(),
+        },
+    ]
+}
+
+/// 文件名按后缀找分类目录；找不到返回 None
+pub fn category_dir_for(name: &str, categories: &[CategorySetting]) -> Option<String> {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if ext.is_empty() || ext == name.to_ascii_lowercase() {
+        return None;
+    }
+    for c in categories {
+        for s in c.suffixes.split(',') {
+            if s.trim().eq_ignore_ascii_case(&ext) {
+                return Some(c.dir.clone());
+            }
+        }
+    }
+    None
 }
 
 fn default_true() -> bool {
@@ -127,7 +233,7 @@ fn default_browser() -> String {
 }
 
 fn default_threads() -> usize {
-    8
+    16
 }
 
 impl Default for AppSettings {
@@ -141,6 +247,19 @@ impl Default for AppSettings {
             out_dir: String::new(),
             threads: default_threads(),
             auto_check_update: true,
+            theme: default_theme(),
+            theme_color: 0,
+            auto_classify: false,
+            categories: default_categories(),
+            max_concurrent: default_max_concurrent(),
+            auto_resume: false,
+            user_agent: default_user_agent(),
+            auto_unzip: false,
+            infinite_retry: false,
+            max_retries: default_max_retries(),
+            default_direct: false,
+            show_progress_popup: true,
+            desktop_notify: true,
         }
     }
 }
@@ -177,10 +296,19 @@ pub fn migrate_legacy_data_dir() {
 }
 
 pub fn load_settings() -> AppSettings {
-    std::fs::read_to_string(settings_path())
+    let mut s: AppSettings = std::fs::read_to_string(settings_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // 老设置文件里没有分类：补默认四类（不写回文件，改了设置时才存）
+    if s.categories.is_empty() {
+        s.categories = default_categories();
+    }
+    // 0.8.0 起默认连接数改为 16；旧默认值 8 视为没改过，一并迁到 16
+    if s.threads == 8 {
+        s.threads = 16;
+    }
+    s
 }
 
 pub fn save_settings(s: &AppSettings) {
@@ -425,7 +553,7 @@ async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: 
     let noop: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
     let res = (|| async {
         let (lim, refill) = crate::limiter::make_limiter(limit)?;
-        let r = crate::stream::download_stream(audio_url, &audio_tmp, threads, None, lim.clone(), noop, cancel.clone()).await;
+        let r = crate::stream::download_stream(audio_url, &audio_tmp, threads, None, lim.clone(), noop, None, cancel.clone()).await;
         if let Some(h) = refill {
             h.abort();
         }
@@ -621,7 +749,7 @@ pub async fn download_yt(
             }
         };
         let cap = if quality == 0 { None } else { Some(quality) };
-        let res = crate::stream::download_stream(&url, &out_file, threads, cap, lim.clone(), cb, cancel.clone()).await;
+        let res = crate::stream::download_stream(&url, &out_file, threads, cap, lim.clone(), cb, None, cancel.clone()).await;
         if let Some(pb) = pb {
             if res.is_ok() { pb.finish_with_message("完成"); } else { pb.abandon_with_message("失败"); }
         }
@@ -675,7 +803,7 @@ pub async fn download_yt(
             }
         };
         let auth = if crate::hf::is_hf_url(&url) { crate::hf::token() } else { None };
-        let res = crate::engine::download(&url, &out_file, threads, cb, lim.clone(), auth.as_deref(), cancel.clone()).await;
+        let res = crate::engine::download(&url, &out_file, threads, cb, lim.clone(), auth.as_deref(), None, cancel.clone()).await;
         if let Some(pb) = pb {
             if res.is_ok() { pb.finish_with_message("完成"); } else { pb.abandon_with_message("失败"); }
         }

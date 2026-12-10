@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "haprdl"
-version = "0.7.9"
+version = "0.8.0"
 dependencies = [
  "aes",
  "anyhow",

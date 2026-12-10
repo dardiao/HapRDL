@@ -196,7 +196,7 @@ async fn run_download(url: &str, out: &PathBuf, threads: usize, limit: &Option<S
     let (pb, cb) = progress::new_progress_bar();
     let start = Instant::now();
 
-    let res = engine::download(url, out, threads, cb, lim, auth.as_deref(), None).await;
+    let res = engine::download(url, out, threads, cb, lim, auth.as_deref(), None, None).await;
     if let Some(h) = refill {
         h.abort();
     }
@@ -239,7 +239,7 @@ async fn run_stream(url: &str, out: &PathBuf, threads: usize, limit: &Option<Str
     let (lim, refill) = make_limiter(limit)?;
     let (pb, cb) = progress::new_stream_bar();
     let start = Instant::now();
-    let res = stream::download_stream(url, out, threads, quality, lim, cb, None).await;
+    let res = stream::download_stream(url, out, threads, quality, lim, cb, None, None).await;
     if let Some(h) = refill {
         h.abort();
     }
@@ -584,7 +584,7 @@ async fn main() -> Result<()> {
             // （比如链接 /1109824?… 实际是 xxx.exe），有就改用它
             if args.output.is_none() && !stream::is_stream_url(&url) {
                 let auth = if hf::is_hf_url(&url) { hf::token() } else { None };
-                if let Some(name) = engine::suggested_filename(&url, auth.as_deref()).await {
+                if let Some(name) = engine::suggested_filename(&url, auth.as_deref(), None).await {
                     if out.file_name().map(|s| s.to_string_lossy().to_string()) != Some(name.clone()) {
                         out.set_file_name(&name);
                         println!("文件名改用服务器给的：{}", name);
