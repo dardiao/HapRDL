@@ -1,17 +1,17 @@
-//! rdl — Rust 下载器 CLI（V1.2）
+//! haprdl — HapRDL 下载器 CLI（V1.2）
 //!
 //! 直接下载（兼容 V1/V1.1）：
-//!   rdl <URL> [-o 输出文件] [-t 线程数] [--limit 限速]
-//!   rdl https://example.com/file.zip -o file.zip -t 16 --limit 5M
+//!   haprdl <URL> [-o 输出文件] [-t 线程数] [--limit 限速]
+//!   haprdl https://example.com/file.zip -o file.zip -t 16 --limit 5M
 //!
 //! 任务队列：
-//!   rdl add <URL> [-o 输出] [-t 线程] [--limit 限速]   # 只加队，不下载
-//!   rdl list                                            # 看队列
-//!   rdl start [--dest-dir 目录] [--limit 限速]          # 按顺序下完，失败不堵队
-//!   rdl remove <id>                                     # 删任务（不删已下好的文件）
-//!   rdl clear                                           # 清空队列
+//!   haprdl add <URL> [-o 输出] [-t 线程] [--limit 限速]   # 只加队，不下载
+//!   haprdl list                                            # 看队列
+//!   haprdl start [--dest-dir 目录] [--limit 限速]          # 按顺序下完，失败不堵队
+//!   haprdl remove <id>                                     # 删任务（不删已下好的文件）
+//!   haprdl clear                                           # 清空队列
 //!
-//! 暂停 = Ctrl+C：当前任务的 .part/.json 还在，下次 `rdl start` 从断点续传。
+//! 暂停 = Ctrl+C：当前任务的 .part/.json 还在，下次 `haprdl start` 从断点续传。
 //! 分类：add 时按扩展名分类（video/music/program/archive/document/image/other），
 //! 没有显式 -o 的任务，`start` 时会存进 <dest-dir>/<分类>/ 文件名。
 
@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
-#[command(name = "rdl", version, about = "Rust 自研下载器 V1.2：限速 + 任务队列 + 分类归档")]
+#[command(name = "haprdl", version, about = "HapRDL：限速 + 任务队列 + 分类归档")]
 #[command(args_conflicts_with_subcommands = true)]
 struct Args {
     /// 直接下载的链接（和子命令二选一）
@@ -299,14 +299,14 @@ fn cmd_add(url: String, output: Option<PathBuf>, threads: usize, limit: Option<S
     );
     tasks.push(task);
     queue::save(&tasks)?;
-    println!("队列现在有 {} 个任务，跑 `rdl start` 开始下载。", tasks.len());
+    println!("队列现在有 {} 个任务，跑 `haprdl start` 开始下载。", tasks.len());
     Ok(())
 }
 
 fn cmd_list() -> Result<()> {
     let tasks = queue::load();
     if tasks.is_empty() {
-        println!("队列是空的。`rdl add <URL>` 加一个。");
+        println!("队列是空的。`haprdl add <URL>` 加一个。");
         return Ok(());
     }
     println!("队列（{} 个，存在 {}）：", tasks.len(), queue::store_path().display());
@@ -355,7 +355,7 @@ async fn cmd_start(dest_dir: PathBuf, limit_override: Option<String>) -> Result<
         .map(|(i, _)| i)
         .collect();
     if queued.is_empty() {
-        println!("没有排队中的任务。`rdl add <URL>` 先加一个，或 `rdl list` 看看。");
+        println!("没有排队中的任务。`haprdl add <URL>` 先加一个，或 `haprdl list` 看看。");
         return Ok(());
     }
     let total_queued = queued.len();
@@ -368,7 +368,7 @@ async fn cmd_start(dest_dir: PathBuf, limit_override: Option<String>) -> Result<
         tasks[idx].error = None;
         queue::save(&tasks)?;
         let out = resolve_output(&task, &dest_dir);
-        // 把实际落盘路径写回任务，下次 `rdl list` 才能找到文件、显示大小；
+        // 把实际落盘路径写回任务，下次 `haprdl list` 才能找到文件、显示大小；
         // 显式 -o 的任务解析出来就是原路径，不变。
         tasks[idx].output = Some(out.clone());
         queue::save(&tasks)?;
@@ -390,13 +390,15 @@ async fn cmd_start(dest_dir: PathBuf, limit_override: Option<String>) -> Result<
     }
     println!("\n队列完成：成功 {} 个，失败 {} 个。", done, failed);
     if failed > 0 {
-        println!("失败的任务还在队列里，修好后跑 `rdl start` 会只重下失败的（已完成的不会重下）。");
+        println!("失败的任务还在队列里，修好后跑 `haprdl start` 会只重下失败的（已完成的不会重下）。");
     }
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // 数据目录改名：老 ~/.rdl 第一次运行时搬到 ~/.haprdl（设置和任务都在里面）
+    yt::migrate_legacy_data_dir();
     let args = Args::parse();
     match args.command {
         Some(Command::Add { url, output, threads, limit }) => cmd_add(url, output, threads, limit),
@@ -407,7 +409,7 @@ async fn main() -> Result<()> {
             let before = tasks.len();
             tasks.retain(|t| t.id != id);
             if tasks.len() == before {
-                println!("队列里没有 id 为 {} 的任务，`rdl list` 看看。", id);
+                println!("队列里没有 id 为 {} 的任务，`haprdl list` 看看。", id);
             } else {
                 queue::save(&tasks)?;
                 println!("已删除任务 {}（已下好的文件没动）。", id);
@@ -441,7 +443,7 @@ async fn main() -> Result<()> {
                 // 先查 API：确认文件存在，顺便拿官方 SHA256，边下边验
                 let files = hf::list_files(&repo, &revision).await?;
                 let target = files.iter().find(|f| f.path == file)
-                    .ok_or_else(|| anyhow!("仓库里没有这个文件：{}（`rdl hf list {}` 看看）", file, repo))?;
+                    .ok_or_else(|| anyhow!("仓库里没有这个文件：{}（`haprdl hf list {}` 看看）", file, repo))?;
                 let out: PathBuf = match &output {
                     Some(p) => p.clone(),
                     None => PathBuf::from(file.rsplit('/').next().unwrap_or(&file)),
@@ -525,7 +527,7 @@ async fn main() -> Result<()> {
         Some(Command::Serve { port }) => serve::run_serve(port).await,
         Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser, cookies }) => {
             // 命令行给了 Cookie 就只按给的来（浏览器那档失败再回落直连）；
-            // 没给就用 GUI 里设好存在 ~/.rdl/settings.json 的解锁策略（默认自动：
+            // 没给就用 GUI 里设好存在 ~/.haprdl/settings.json 的解锁策略（默认自动：
             // 先直连，被拦截时依次试 Safari → Chrome → Edge → Firefox → Chromium → Brave → Arc）
             let attempts = match (cookies, cookies_from_browser) {
                 (Some(f), Some(_)) => {
@@ -570,7 +572,7 @@ async fn main() -> Result<()> {
             let url = match args.url {
                 Some(u) => u,
                 None => {
-                    println!("用法：rdl <URL> 直接下载，或 rdl add <URL> 加进队列。`rdl --help` 看全部命令。");
+                    println!("用法：haprdl <URL> 直接下载，或 haprdl add <URL> 加进队列。`haprdl --help` 看全部命令。");
                     return Ok(());
                 }
             };

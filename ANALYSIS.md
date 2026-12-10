@@ -66,7 +66,7 @@
 ```
 ┌─────────────┐ ┌──────────────┐ ┌──────────────────┐
 │ CLI / GUI │──▶│ 任务管理器 │──▶│ 下载引擎 │
-│ rdl / egui │ │ 队列/暂停/恢复│ │ HTTP / BT / HLS │
+│ haprdl / egui │ │ 队列/暂停/恢复│ │ HTTP / BT / HLS │
 │ │ │ 持久化 tasks │ │ 分段 / 校验 / 合并│
 └─────────────┘ └──────────────┘ └──────────────────┘
 │ │
@@ -127,14 +127,14 @@ SQLite / JSON 磁盘.part +.json
 
 ### 3.6 分阶段路线
 
-- **V1（已验证）**：HTTP/HTTPS 多线程分段 + 断点续传 + 进度/速度/ETA + 总量校验。命令：`rdl <URL> -o 文件 -t 16`。
+- **V1（已验证）**：HTTP/HTTPS 多线程分段 + 断点续传 + 进度/速度/ETA + 总量校验。命令：`haprdl <URL> -o 文件 -t 16`。
 - **V1.1（已验证，当前版本 0.2.0）**：动态分段——不用运行中对半切，改用小分片 + 工作队列实现等效：目标约 2MB/片（256KB~4MB clamp），70MB 切 65 片，8 个 worker 循环取片，快的 worker 多拿片，慢片最多拖 4MB；worker 下完一片直接取下一片，reqwest 连接池复用连接。断点还是每秒落盘，中断重跑从片内进度续传。
 - **V2（流媒体，已验证，版本 0.4.0）**：BT/磁力已跳过（用户决定 2026-12-02：现在很少人用了，`librqbit` 又重，不进默认构建；以后真有具体需求再做成可选 feature）。V2 只做 HLS/DASH：HLS 主播放列表选码率 + AES-128 解密 + ffmpeg/TS 拼接合并；DASH SegmentTemplate + 视频/音频双轨 + ffmpeg 合并；只支持公开无 DRM 的 VOD。
-- **V2.1（HuggingFace，已验证，版本 0.5.0）**：`rdl hf list/get/all`，tree API 查文件 + LFS SHA256，下完自动校验；每次分片请求走 resolve 链接拿新签名（Range 透过 302 依然 206，签名过期问题就没了）；HF 链接默认 16 线程；`HF_TOKEN` 支持私有/受限模型。不做 xet 去重下载。
-- **V3（图形界面 + 视频嗅探，当前版本 0.6.0）**：`rdl gui`（egui + glow，OpenGL，不用 GPU 驱动，单二进制）；`rdl serve`（127.0.0.1:8472，POST /sniff + GET /tasks）+ Chrome 扩展（webRequest 只监听不拦截，popup 点下载才发本机）；`rdl yt`（yt-dlp -J 解析：m3u8 走 stream 引擎、直链走 engine、分离轨让 yt-dlp 自己下合并）。serve、yt、GUI 全部实测通过（2026-12-03）：GUI 中文需内嵌字体（egui 不认系统字体，ab_glyph 只读 TTF，.ttc/.otf 读不了）——已内嵌思源黑体 SC 子集 7.4MB，二进制从 9.6MB 涨到 17MB；Xvfb 下端到端下完 httpbin 1MB。YouTube：解析拿 53 个格式，Rick Astley 分离轨完整下完合并（av1 + aac，213 秒，244MB）。修过一个真 bug：YouTube 的 HLS 是 fMP4，stream 引擎下不了，之前 `rdl yt` 直接报错退出，现在自动 fallback 到 yt-dlp 原生下载并清理临时目录。0.6.5 已做：`rdl yt` 默认清晰度上限 1080p（`--quality` 可改，0 为不设限），m3u8/直链/分离轨三条路都按上限挑；单元测试 5 项 + 本地假 yt-dlp 端到端 4 项通过（360→360p、默认→1080p、0→2160p、分离轨选择器带 height<=1080）。VM 重启会丢 apt 装的包和 /usr/local/bin，系统自带的 os-intent replay 会把 apt 包重装回来（要等它跑完，期间 apt 锁被占着）。
+- **V2.1（HuggingFace，已验证，版本 0.5.0）**：`haprdl hf list/get/all`，tree API 查文件 + LFS SHA256，下完自动校验；每次分片请求走 resolve 链接拿新签名（Range 透过 302 依然 206，签名过期问题就没了）；HF 链接默认 16 线程；`HF_TOKEN` 支持私有/受限模型。不做 xet 去重下载。
+- **V3（图形界面 + 视频嗅探，当前版本 0.6.0）**：`haprdl gui`（egui + glow，OpenGL，不用 GPU 驱动，单二进制）；`haprdl serve`（127.0.0.1:8472，POST /sniff + GET /tasks）+ Chrome 扩展（webRequest 只监听不拦截，popup 点下载才发本机）；`haprdl yt`（yt-dlp -J 解析：m3u8 走 stream 引擎、直链走 engine、分离轨让 yt-dlp 自己下合并）。serve、yt、GUI 全部实测通过（2026-12-03）：GUI 中文需内嵌字体（egui 不认系统字体，ab_glyph 只读 TTF，.ttc/.otf 读不了）——已内嵌思源黑体 SC 子集 7.4MB，二进制从 9.6MB 涨到 17MB；Xvfb 下端到端下完 httpbin 1MB。YouTube：解析拿 53 个格式，Rick Astley 分离轨完整下完合并（av1 + aac，213 秒，244MB）。修过一个真 bug：YouTube 的 HLS 是 fMP4，stream 引擎下不了，之前 `haprdl yt` 直接报错退出，现在自动 fallback 到 yt-dlp 原生下载并清理临时目录。0.6.5 已做：`haprdl yt` 默认清晰度上限 1080p（`--quality` 可改，0 为不设限），m3u8/直链/分离轨三条路都按上限挑；单元测试 5 项 + 本地假 yt-dlp 端到端 4 项通过（360→360p、默认→1080p、0→2160p、分离轨选择器带 height<=1080）。VM 重启会丢 apt 装的包和 /usr/local/bin，系统自带的 os-intent replay 会把 apt 包重装回来（要等它跑完，期间 apt 锁被占着）。
 - **V1.2（已验证，版本 0.3.0）**：限速 + 任务队列 + 分类归档。
   - 限速：令牌桶，全局共享（多线程加起来不超过限速，不是每线程各限一份）；桶容量 1 秒，每 100ms 补限速/10；写盘前拿令牌。格式 `500K` / `1M` / `5MB`。
-  - 队列：`rdl add/list/start/remove/clear`，存 `~/.rdl/tasks.json`；`start` 按顺序下，失败不堵队，最后汇总；没有守护进程，暂停就是 Ctrl+C，`load` 时把残留的 downloading 视为排队中，重跑 `start` 从断点续传。
+  - 队列：`haprdl add/list/start/remove/clear`，存 `~/.haprdl/tasks.json`；`start` 按顺序下，失败不堵队，最后汇总；没有守护进程，暂停就是 Ctrl+C，`load` 时把残留的 downloading 视为排队中，重跑 `start` 从断点续传。
   - 分类：按扩展名分 video/music/program/archive/document/image/other；没有显式 `-o` 的任务，`start` 时存进 `<dest-dir>/<分类>/文件名`，实际路径写回任务，`list` 能找到文件并显示大小。
 - **V2**：BT/磁力（`librqbit`）、HLS/DASH、HuggingFace 自适应并发。
 - **V3**：浏览器扩展嗅探 + yt-dlp 解析 + egui 图形界面 + 分类归档 + 批量管理。
@@ -160,11 +160,11 @@ SQLite / JSON 磁盘.part +.json
 ## 5. 在 Mac mini 上跑 V1
 
 ```bash
-cd ~/Desktop/rust-downloader
+cd ~/Desktop/HapRDL
 cargo run --release -- https://example.com/file.zip -o file.zip -t 16
 # 或者先编译再跑
 cargo build --release
-./target/release/rdl https://example.com/file.zip -t 16
+./target/release/haprdl https://example.com/file.zip -t 16
 ```
 
 > 注意：本机（这个 Linux 虚拟机）上没有 Rust，我是现装的 1.89.0 测的；你 Mac 上已有 Rust 环境，直接 `cargo run` 就行。

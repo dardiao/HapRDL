@@ -1,9 +1,9 @@
 //! 任务队列（V1.2）：add / list / start / remove / clear
 //!
-//! 存储：~/.rdl/tasks.json（JSON，一眼能看懂，坏了删掉重建就行）。
+//! 存储：~/.haprdl/tasks.json（JSON，一眼能看懂，坏了删掉重建就行）。
 //! 状态只有四种：queued / downloading / done / failed。
 //! 没有后台守护进程，所以“暂停”就是 Ctrl+C：当前任务的 .part/.json 还在，
-//! 下次 `rdl start` 会从断点续传；load 时把上次残留的 downloading 视为 queued。
+//! 下次 `haprdl start` 会从断点续传；load 时把上次残留的 downloading 视为 queued。
 //! 失败的任务不堵队，`start` 会跳过它继续下一个，最后汇总告诉你哪个失败了。
 
 use anyhow::{Context, Result};
@@ -90,7 +90,7 @@ pub fn filename_from_url(url: &str) -> String {
 
 pub fn store_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".rdl").join("tasks.json")
+    PathBuf::from(home).join(".haprdl").join("tasks.json")
 }
 
 pub fn load() -> Vec<Task> {

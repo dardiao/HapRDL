@@ -1,4 +1,4 @@
-// popup：列出当前标签页抓到的视频链接，点下载就发给本机 rdl。
+// popup：列出当前标签页抓到的视频链接，点下载就发给本机 HapRDL。
 // 当前页是 YouTube 视频页时，上面多一个“下载当前页面视频”按钮
 // （油管的流地址没有 .mp4 后缀，抓不到，直接把页面地址发过去走 yt-dlp 解析）。
 const statusEl = document.getElementById("status");
@@ -24,7 +24,7 @@ async function refresh() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const ping = await chrome.runtime.sendMessage({ action: "ping" });
   if (!ping.ok) {
-    statusEl.textContent = "没连上本地服务：先在终端跑 rdl serve，再刷新这个页面。";
+    statusEl.textContent = "没连上本地服务：先在终端跑 haprdl serve，再刷新这个页面。";
     statusEl.className = "bad";
   } else {
     statusEl.textContent = "本地服务已连接。";

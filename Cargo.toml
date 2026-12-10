@@ -1,12 +1,12 @@
 [package]
-name = "rust-downloader"
-version = "0.7.3"
+name = "haprdl"
+version = "0.7.4"
 edition = "2021"
-description = "Rust 自研下载器 V3：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
+description = "HapRDL：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
 license = "MIT"
 
 [[bin]]
-name = "rdl"
+name = "haprdl"
 path = "src/main.rs"
 
 [dependencies]
@@ -28,6 +28,8 @@ url = "2"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
 # V3：嗅探本地服务 127.0.0.1:8472
 axum = "0.8"
+# 窗口图标：启动时解 assets/icon-256.png（只用 png 解码，不拉 image 大包）
+png = "0.17"
 # V3.3：GUI 里“浏览…”选保存目录（原生文件对话框，macOS 用访达的选框）
 rfd = "0.15"
 # 0.7.2：GUI 里下载完成时间显示本地时钟（完成 14:32），只用 clock，不用 serde 等

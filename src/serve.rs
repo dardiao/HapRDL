@@ -1,8 +1,8 @@
-//! 本地嗅探服务（V3）：`rdl serve`
+//! 本地嗅探服务（V3）：`haprdl serve`
 //!
 //! 只绑 127.0.0.1:8472，本机浏览器扩展才能连，外网连不进来。
 //! - POST /sniff {"url": "...", "title": "...", "kind": "yt"}：扩展把抓到的视频链接发过来，
-//!   服务端立刻开下（YouTube 页面走 yt-dlp 解析，按 ~/.rdl/settings.json 里的解锁策略；
+//!   服务端立刻开下（YouTube 页面走 yt-dlp 解析，按 ~/.haprdl/settings.json 里的解锁策略；
 //!   直链走 engine，.m3u8/.mpd 走 stream，HF 链接走 HF 模式），存在 ~/Downloads（没有就存在当前目录）。
 //!   同一个链接正在下就不重复建任务，直接返回已有的任务 id。
 //! - GET /tasks：任务列表（GUI 轮询这个接口，把嗅探任务显示出来）。
@@ -166,7 +166,7 @@ async fn handle_sniff(State(state): State<AppState>, Json(req): Json<SniffReq>) 
         let is_hf = hf::is_hf_url(&url);
         let threads = if is_hf { 16 } else { 8 };
         let auth = if is_hf { hf::token() } else { None };
-        // 视频页面（YouTube 等）：走 yt-dlp 解析，解锁策略读 ~/.rdl/settings.json
+        // 视频页面（YouTube 等）：走 yt-dlp 解析，解锁策略读 ~/.haprdl/settings.json
         // （GUI 里设一次，serve 和命令行都跟着用）；文件名按视频标题定，下完回写任务行
         let res = if is_yt {
             let attempts = crate::yt::cookie_attempts(&crate::yt::load_settings());
@@ -210,7 +210,7 @@ async fn handle_tasks(State(state): State<AppState>) -> Json<Vec<ServeTask>> {
 }
 
 async fn handle_root() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"ok": true, "service": "rdl-sniff"}))
+    Json(serde_json::json!({"ok": true, "service": "haprdl-sniff"}))
 }
 
 pub async fn run_serve(port: u16) -> anyhow::Result<()> {

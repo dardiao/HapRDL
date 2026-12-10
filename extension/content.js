@@ -1,5 +1,5 @@
-// rdl 页面内下载按钮 — content script
-// 在页面上的主视频右上角显示一个小按钮，点一下就发给本机 rdl 下载。
+// haprdl 页面内下载按钮 — content script
+// 在页面上的主视频右上角显示一个小按钮，点一下就发给本机 HapRDL 下载。
 // YouTube：发页面地址（走 yt-dlp 解析——油管的 videoplayback 链接没有 .mp4 后缀，
 //   抓流没用，而且 <video> 的 src 是 blob 链接，下不了）；
 // 其它站：发视频的直链（只有 http(s) 直链才显示按钮，blob 链接不显示，
@@ -8,7 +8,7 @@
 // 每 0.5 秒 + 滚动/尺寸变化/页面结构变化时重算位置——YouTube 切视频不刷新页面也能跟上。
 
 const YT_PAGE_RE = /^(?:https?:\/\/)?(?:www\.|m\.)?(?:youtube\.com\/(?:watch|shorts|live)|youtu\.be\/)/i;
-const BTN_ID = "rdl-float-download-btn";
+const BTN_ID = "haprdl-float-download-btn";
 
 let btn = null;
 let currentVideo = null;
@@ -50,8 +50,8 @@ function ensureBtn() {
   btn = document.createElement("button");
   btn.id = BTN_ID;
   btn.type = "button";
-  btn.textContent = "rdl 下载";
-  btn.title = "用 rdl 下载这个视频";
+  btn.textContent = "HapRDL 下载";
+  btn.title = "用 HapRDL 下载这个视频";
   btn.style.cssText = [
     "position: fixed",
     "z-index: 2147483647",
@@ -88,7 +88,7 @@ function ensureBtn() {
       });
       btn.textContent = r && r.ok ? "已发送 #" + r.id : "发送失败";
     } catch (e) {
-      btn.textContent = "rdl 没连上";
+      btn.textContent = "HapRDL 没连上";
     }
     setTimeout(() => {
       btn.disabled = false;

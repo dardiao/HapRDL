@@ -28,14 +28,14 @@ type CancelFlag = Option<Arc<AtomicBool>>;
 
 type Aes128Cbc = Decryptor<Aes128>;
 
-/// 分片临时目录：输出文件旁边，`.<文件名>.rdl-tmp-<随机>`，成功后删掉
+/// 分片临时目录：输出文件旁边，`.<文件名>.haprdl-tmp-<随机>`，成功后删掉
 fn tmp_dir_for(out: &Path) -> PathBuf {
     let stem = out
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "stream".to_string());
     let parent = out.parent().filter(|p| !p.as_os_str().is_empty());
-    let dir = format!(".{}-rdl-tmp-{}", stem, random_suffix());
+    let dir = format!(".{}-haprdl-tmp-{}", stem, random_suffix());
     match parent {
         Some(p) => p.join(dir),
         None => PathBuf::from(dir),
@@ -68,7 +68,7 @@ fn resolve(base: &str, rel: &str) -> String {
 async fn fetch_text(client: &Client, url: &str) -> Result<String> {
     let resp = client
         .get(url)
-        .header("User-Agent", "rust-downloader/0.6.5")
+        .header("User-Agent", "HapRDL/0.6.5")
         .send()
         .await
         .with_context(|| format!("拉播放列表失败：{}", url))?;
@@ -236,7 +236,7 @@ async fn download_hls(
             }
         } else if line.starts_with("#EXT-X-MAP:") {
             // fMP4 初始化段：V2 先不支持，明确报错，不出坏文件
-            return Err(anyhow!("这个 HLS 是 fMP4（#EXT-X-MAP），流媒体引擎只支持 TS 分片；可改用 rdl yt <链接>（yt-dlp 原生下载）"));
+            return Err(anyhow!("这个 HLS 是 fMP4（#EXT-X-MAP），流媒体引擎只支持 TS 分片；可改用 haprdl yt <链接>（yt-dlp 原生下载）"));
         } else if !line.is_empty() && !line.starts_with('#') {
             segments.push(HlsSegment {
                 url: resolve(&playlist_url, line),
@@ -636,7 +636,7 @@ pub async fn download_stream(
     cancel: CancelFlag,
 ) -> Result<PathBuf> {
     let client = Client::builder()
-        .user_agent("rust-downloader/0.7.3")
+        .user_agent("HapRDL/0.7.4")
         .build()?;
     let base = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if base.ends_with(".m3u8") {

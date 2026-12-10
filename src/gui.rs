@@ -1,11 +1,11 @@
 //! 图形界面（V3）：egui 下载管理器
 //!
-//! `rdl gui` 打开一个窗口：填链接 → 开始下载 → 看进度/速度。
+//! `haprdl gui` 打开一个窗口：填链接 → 开始下载 → 看进度/速度。
 //! 下载跑在后台线程（每个任务一个 tokio runtime），进度通过共享状态
 //! 回写到界面。直链、.m3u8/.mpd 流媒体、HF 链接都支持，和命令行走同一套引擎。
-//! 勾上“视频页面”就是 `rdl yt`：用 yt-dlp 解析 YouTube 之类的视频页面再下，
+//! 勾上“视频页面”就是 `haprdl yt`：用 yt-dlp 解析 YouTube 之类的视频页面再下，
 //! 上限默认 1080p（和命令行一样）；m3u8 / 直链两档有进度条，yt-dlp 原生合并那档没有。
-//! 另外每 2 秒轮询一次本地嗅探服务（`rdl serve`，127.0.0.1:8472），
+//! 另外每 2 秒轮询一次本地嗅探服务（`haprdl serve`，127.0.0.1:8472），
 //! 浏览器扩展抓到的视频会出现在同一个列表里。
 
 use crate::engine;
@@ -77,8 +77,8 @@ pub struct DownloaderApp {
     out_input: String,
     threads: usize,
     limit_input: String,
-    yt_page: bool, // 勾上 = 视频页面，走 yt-dlp 解析（rdl yt），不勾 = 直链/流媒体
-    auth: yt::AppSettings, // 持久化设置（~/.rdl/settings.json），改了就存
+    yt_page: bool, // 勾上 = 视频页面，走 yt-dlp 解析（haprdl yt），不勾 = 直链/流媒体
+    auth: yt::AppSettings, // 持久化设置（~/.haprdl/settings.json），改了就存
     settings_dirty: bool,
     last_strategy: String, // 上一帧的解锁方式，用来发现“刚切到 cookies.txt”并弹文件框
     serve_autostart: bool, // 打开就启动嗅探（存在设置里）
@@ -89,10 +89,11 @@ pub struct DownloaderApp {
     serve_ok: Arc<Mutex<bool>>,
     serve_local: Arc<Mutex<bool>>, // 本窗口已经点了“启动嗅探服务”
     update_state: update::UpdateCheckState, // 在线更新：启动自动查 + 手动查 + 下载编译替换
+    show_version_info: bool, // 点了“版本信息”就弹版本窗口（照 hapcli 设置里的版本信息页）
 }
 
 impl DownloaderApp {
-    /// 设置改了就存回 ~/.rdl/settings.json（界面偏好也一起写回去）
+    /// 设置改了就存回 ~/.haprdl/settings.json（界面偏好也一起写回去）
     fn save_settings_if_dirty(&mut self) {
         if !self.settings_dirty {
             return;
@@ -222,6 +223,7 @@ impl DownloaderApp {
             serve_ok,
             serve_local: Arc::new(Mutex::new(false)),
             update_state: update::UpdateCheckState::default(),
+            show_version_info: false,
         };
         // 上次关的时候开着“打开就启动嗅探”，这次打开就直接跑起来，不用再点
         if app.serve_autostart {
@@ -231,7 +233,7 @@ impl DownloaderApp {
     }
 
     /// 点一下就在本窗口里把嗅探服务跑起来（127.0.0.1:8472），关窗口即停；
-    /// 端口已被占用（已经跑了一个 rdl serve）就直接用现成的。
+    /// 端口已被占用（已经跑了一个 haprdl serve）就直接用现成的。
     fn start_serve(&mut self) {
         {
             let mut started = self.serve_local.lock().unwrap();
@@ -259,7 +261,7 @@ impl DownloaderApp {
                         let msg = e.to_string();
                         let mut log = log.lock().unwrap();
                         if msg.contains("Address already in use") {
-                            log.push("8472 端口已被占用：可能已经跑了一个 rdl serve，直接用现成的就行。".to_string());
+                            log.push("8472 端口已被占用：可能已经跑了一个 haprdl serve，直接用现成的就行。".to_string());
                         } else {
                             log.push(format!("嗅探服务启动失败：{}", e));
                         }
@@ -274,7 +276,7 @@ impl DownloaderApp {
     /// 打开 extension 文件夹 + 打开浏览器的扩展页，并把要点的三步写进日志，装好一次就行。
     fn install_extension(&mut self) {
         let browser = EXT_BROWSERS[self.ext_browser];
-        // extension 文件夹：可执行文件在 <项目>/target/release/rdl，扩展在 <项目>/extension
+        // extension 文件夹：可执行文件在 <项目>/target/release/haprdl，扩展在 <项目>/extension
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
@@ -290,7 +292,7 @@ impl DownloaderApp {
         let ext_dir = match ext_dir {
             Some(d) if d.join("manifest.json").exists() => d,
             _ => {
-                self.log("找不到 extension 文件夹：在解压出来的 rust-downloader 文件夹里才有，先确认解压位置。".to_string());
+                self.log("找不到 extension 文件夹：在解压出来的 HapRDL 文件夹里才有，先确认解压位置。".to_string());
                 return;
             }
         };
@@ -326,6 +328,79 @@ impl DownloaderApp {
 
     /// 在线更新的弹窗 / 进度：有新版本、下载中、编译中、失败时才显示；
     /// Idle / 已是最新时不占地方（“已是最新”只在刚手动查完时显示一行）。
+    /// 版本信息弹窗：照 hapcli 设置 → 版本信息页（应用程序、版本、更新通道、更新状态、数据目录）。
+    fn show_version_info_window(&mut self, ctx: &egui::Context) {
+        if !self.show_version_info {
+            return;
+        }
+        let status_text = match &self.update_state.status {
+            UpdateStatus::Idle => "未检查".to_string(),
+            UpdateStatus::Checking => "正在检查…".to_string(),
+            UpdateStatus::UpToDate => "已是最新版本".to_string(),
+            UpdateStatus::UpdateAvailable { version, .. } => format!("发现新版本 {}", version),
+            UpdateStatus::Downloading { version, .. } => format!("正在下载新版本 {}…", version),
+            UpdateStatus::Building { version, .. } => format!("正在编译新版本 {}…", version),
+            UpdateStatus::DownloadFailed { version, message } => {
+                format!("更新到 {} 失败：{}", version, message)
+            }
+            UpdateStatus::ReadyToInstall => "新版本已就位，正在重启…".to_string(),
+            UpdateStatus::Error(message) => format!("检查更新失败：{}", message),
+        };
+        let data_dir = yt::settings_path()
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut open = self.show_version_info;
+        // 关闭按钮在弹窗里也要改 open，但 open 已被 .open() 可变借用，
+        // 所以用 Cell 传个关闭信号，画完再统一改
+        let close = std::cell::Cell::new(false);
+        egui::Window::new("版本信息")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                egui::Grid::new("version_info_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("应用程序");
+                        ui.label("HapRDL");
+                        ui.end_row();
+                        ui.label("版本");
+                        ui.label(update::current_version());
+                        ui.end_row();
+                        ui.label("更新通道");
+                        ui.weak("稳定版（main 分支）");
+                        ui.end_row();
+                        ui.label("更新状态");
+                        ui.label(&status_text);
+                        ui.end_row();
+                        ui.label("数据目录");
+                        ui.horizontal(|ui| {
+                            ui.weak(&data_dir);
+                            if ui.button("打开").clicked() {
+                                open_path(std::path::Path::new(&data_dir));
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("GitHub");
+                        ui.hyperlink_to(
+                            "github.com/dardiao/HapRDL",
+                            "https://github.com/dardiao/HapRDL",
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(8.0);
+                if ui.button("关闭").clicked() {
+                    close.set(true);
+                }
+            });
+        if close.get() {
+            open = false;
+        }
+        self.show_version_info = open;
+    }
+
     fn show_update_panel(&mut self, ui: &mut egui::Ui) {
         // 先把要显示的东西克隆出来，免得画的时候借用冲突
         let status = self.update_state.status.clone();
@@ -640,7 +715,7 @@ impl DownloaderApp {
                     let _ = start;
                 });
                 let res = if yt_page {
-                    // 视频页面：yt-dlp 解析，默认上限 1080p（和命令行 rdl yt 一样）；
+                    // 视频页面：yt-dlp 解析，默认上限 1080p（和命令行 haprdl yt 一样）；
                     // 进度回写到任务行（m3u8 / 直链两档有，yt-dlp 原生合并那档没有）
                     yt::download_yt(&url, &yt_out, threads, &lim_opt, 1080, attempts, Some(cb.clone()), Some(cancel.clone())).await
                 } else if is_stream {
@@ -1038,8 +1113,10 @@ impl eframe::App for DownloaderApp {
             }
             ctx.request_repaint_after(Duration::from_millis(200));
         }
+        // 版本信息弹窗（照 hapcli 设置里的版本信息页：程序名、版本、更新通道、更新状态、数据目录）
+        self.show_version_info_window(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Rust 下载器 rdl");
+            ui.heading(format!("HapRDL {}", update::current_version()));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("下载链接：");
@@ -1241,6 +1318,9 @@ impl eframe::App for DownloaderApp {
                     self.settings_dirty = true;
                 }
                 ui.label(format!("当前版本 {}", update::current_version()));
+                if ui.button("版本信息").clicked() {
+                    self.show_version_info = true;
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("浏览器扩展：");
@@ -1417,7 +1497,7 @@ impl eframe::App for DownloaderApp {
                     ui.label(line);
                 }
             });
-            // 设置改了就存回 ~/.rdl/settings.json（只在改了的那帧写一次）
+            // 设置改了就存回 ~/.haprdl/settings.json（只在改了的那帧写一次）
             self.save_settings_if_dirty();
         });
     }
@@ -1443,15 +1523,49 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// 启动时解 assets/icon-256.png 当窗口图标；解不开就用默认图标，不影响启动。
+fn load_window_icon() -> egui::IconData {
+    let bytes = include_bytes!("../assets/icon-256.png");
+    let decoder = png::Decoder::new(&bytes[..]);
+    let mut reader = match decoder.read_info() {
+        Ok(r) => r,
+        Err(_) => return egui::IconData::default(),
+    };
+    let mut buf = vec![0; reader.output_buffer_size()];
+    if reader.next_frame(&mut buf).is_err() {
+        return egui::IconData::default();
+    }
+    let info = reader.info();
+    let (w, h) = (info.width, info.height);
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for px in buf.chunks_exact(3) {
+                out.extend_from_slice(px);
+                out.push(255);
+            }
+            out
+        }
+        _ => return egui::IconData::default(),
+    };
+    egui::IconData {
+        rgba,
+        width: w,
+        height: h,
+    }
+}
+
 pub fn run_gui() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 640.0])
-            .with_title("Rust 下载器 rdl"),
+            .with_title("HapRDL")
+            .with_icon(load_window_icon()),
         ..Default::default()
     };
     eframe::run_native(
-        "rdl",
+        "haprdl",
         options,
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);

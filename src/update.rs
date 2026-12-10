@@ -1,5 +1,5 @@
-//! 在线更新（照 hapcli 的更新做的，hapcli 是公开仓库 + Releases，rdl 也是公开仓库，
-//! 但 rdl 发版就是往 main 推代码，不单独做 Release，所以检查和下载都走 main 分支）：
+//! 在线更新（照 hapcli 的更新做的，hapcli 是公开仓库 + Releases，haprdl 也是公开仓库，
+//! 但 haprdl 发版就是往 main 推代码，不单独做 Release，所以检查和下载都走 main 分支）：
 //! - 检查：读 main 分支的 Cargo.toml 拿版本号（raw.githubusercontent.com），再读最近 5 条
 //!   commit 当“更新了什么”；比本地新就提示。
 //! - 下载：GitHub 的 main.zip（codeload），带进度 + 速度 + 取消，下完校验字节数。
@@ -8,10 +8,10 @@
 //!   编好先跑 `--version` 验一下确实是新版本。
 //! - 安装：写一个 detached 的 sh 脚本（hapcli 那套），等本进程退出后把新二进制
 //!   拷过去替换、把 extension/、assets/ 和源码同步过去、版本号文件夹改名、再把 GUI 重开。
-//!   命令行 `rdl update` 不走脚本——命令行退了就是退了，直接原地替换就行。
+//!   命令行 `haprdl update` 不走脚本——命令行退了就是退了，直接原地替换就行。
 //! - GUI：启动 4 秒后自动查一次（设置里能关），之后每 6 小时查一次；任务行里也有“检查更新”按钮。
 //! - 测试用的环境变量（只在测试里用，正常不用设）：
-//!   RDL_UPDATE_CHECK_URL / RDL_UPDATE_COMMITS_URL / RDL_UPDATE_DOWNLOAD_URL。
+//!   HAPRDL_UPDATE_CHECK_URL / HAPRDL_UPDATE_COMMITS_URL / HAPRDL_UPDATE_DOWNLOAD_URL。
 
 use std::cmp::Ordering;
 use std::io::{Read, Write};
@@ -25,13 +25,13 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 
 /// 检查：main 分支的 Cargo.toml（公开仓库，匿名能读）。
-const CHECK_URL: &str = "https://raw.githubusercontent.com/dardiao/rust-downloader/main/Cargo.toml";
+const CHECK_URL: &str = "https://raw.githubusercontent.com/dardiao/HapRDL/main/Cargo.toml";
 /// 更新说明：最近 5 条 commit（公开仓库，匿名能读）。
 const COMMITS_URL: &str =
-    "https://api.github.com/repos/dardiao/rust-downloader/commits?per_page=5";
-/// 下载：GitHub 自动打包的 main.zip（公开仓库，匿名能下；解压后顶层是 rust-downloader-main/）。
+    "https://api.github.com/repos/dardiao/HapRDL/commits?per_page=5";
+/// 下载：GitHub 自动打包的 main.zip（公开仓库，匿名能下；解压后顶层是 HapRDL-main/）。
 const DOWNLOAD_URL: &str =
-    "https://github.com/dardiao/rust-downloader/archive/refs/heads/main.zip";
+    "https://github.com/dardiao/HapRDL/archive/refs/heads/main.zip";
 
 /// 自动检查间隔（hapcli 同款：6 小时）。
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -52,15 +52,15 @@ pub fn current_version() -> &'static str {
 }
 
 fn check_url() -> String {
-    std::env::var("RDL_UPDATE_CHECK_URL").unwrap_or_else(|_| CHECK_URL.to_string())
+    std::env::var("HAPRDL_UPDATE_CHECK_URL").unwrap_or_else(|_| CHECK_URL.to_string())
 }
 
 fn commits_url() -> String {
-    std::env::var("RDL_UPDATE_COMMITS_URL").unwrap_or_else(|_| COMMITS_URL.to_string())
+    std::env::var("HAPRDL_UPDATE_COMMITS_URL").unwrap_or_else(|_| COMMITS_URL.to_string())
 }
 
 fn download_url() -> String {
-    std::env::var("RDL_UPDATE_DOWNLOAD_URL").unwrap_or_else(|_| DOWNLOAD_URL.to_string())
+    std::env::var("HAPRDL_UPDATE_DOWNLOAD_URL").unwrap_or_else(|_| DOWNLOAD_URL.to_string())
 }
 
 /// 比较两个版本号（忽略前导 v；预发布版本小于正式版；hapcli 同款逻辑）。
@@ -126,7 +126,7 @@ pub struct UpdateInfo {
 
 fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
-        .user_agent(format!("rdl-updater/{}", current_version()))
+        .user_agent(format!("haprdl-updater/{}", current_version()))
         .timeout(timeout)
         .build()
         .map_err(|e| anyhow!("HTTP 客户端创建失败：{e}"))
@@ -139,7 +139,7 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>> {
     let resp = client.get(check_url()).send().context("检查更新失败：连不上")?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(anyhow!(
-            "检查失败（404）：仓库还没公开，或网络不通；公开仓库后在网页上把 dardiao/rust-downloader 设为 Public 再试"
+            "检查失败（404）：仓库还没公开，或网络不通；公开仓库后在网页上把 dardiao/HapRDL 设为 Public 再试"
         ));
     }
     if !resp.status().is_success() {
@@ -235,7 +235,7 @@ pub fn download_to(
     Ok(())
 }
 
-/// 解压 zip 到目标目录，返回解压后的源码根目录（main.zip 顶层是 rust-downloader-main/，
+/// 解压 zip 到目标目录，返回解压后的源码根目录（main.zip 顶层是 HapRDL-main/，
 /// 只有这一个顶层目录时就进到里面；没有统一顶层时直接用目标目录）。
 /// zip 条目里的 `..` 一律拒绝，防止解压到外面去。
 pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<PathBuf> {
@@ -300,7 +300,7 @@ pub fn cargo_bin() -> PathBuf {
 
 /// 在源码目录编译 release 版；on_line 收到 cargo 的进度行（最新一行就行，界面只显示一行）。
 /// 取消标志在每行之间检查，置了就杀掉 cargo 进程。
-/// 返回编好的二进制路径（<源码>/target/release/rdl）。
+/// 返回编好的二进制路径（<源码>/target/release/haprdl）。
 pub fn build_release(
     src_dir: &Path,
     cancel: &AtomicBool,
@@ -374,9 +374,9 @@ pub fn build_release(
     if !status.success() {
         return Err(anyhow!("cargo build --release 失败（退出码 {}）", status));
     }
-    let bin = src_dir.join("target").join("release").join("rdl");
+    let bin = src_dir.join("target").join("release").join("haprdl");
     if !bin.is_file() {
-        return Err(anyhow!("编译完了但没找到 target/release/rdl"));
+        return Err(anyhow!("编译完了但没找到 target/release/haprdl"));
     }
     Ok(bin)
 }
@@ -398,15 +398,15 @@ pub fn verify_new_binary(bin: &Path, expected_version: &str) -> Result<()> {
     Ok(())
 }
 
-/// 当前可执行文件所在的安装根目录：正常是 <根>/target/release/rdl，根就是往上三级；
+/// 当前可执行文件所在的安装根目录：正常是 <根>/target/release/haprdl，根就是往上三级；
 /// 布局不对时退回可执行文件所在目录。
 pub fn install_root(exe: &Path) -> PathBuf {
     let mut p = exe.to_path_buf();
-    if p.file_name().and_then(|n| n.to_str()) == Some("rdl")
-        && p.parent()
-            .and_then(|d| d.file_name())
-            .and_then(|n| n.to_str())
-            == Some("release")
+    // 不管可执行文件现在叫 haprdl 还是老名字 rdl：只要在 <根>/target/release/ 下，就往上三级到根
+    if p.parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        == Some("release")
         && p
             .parent()
             .and_then(|d| d.parent())
@@ -424,7 +424,7 @@ pub fn install_root(exe: &Path) -> PathBuf {
 
 /// 探测目录是否可写（创建并删除一个临时文件；hapcli 同款）。
 fn dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".rdl-write-test-{}", std::process::id()));
+    let probe = dir.join(format!(".haprdl-write-test-{}", std::process::id()));
     match std::fs::File::create(&probe) {
         Ok(file) => {
             drop(file);
@@ -437,7 +437,7 @@ fn dir_writable(dir: &Path) -> bool {
 
 /// 临时目录：系统临时目录下的固定命名目录（脚本结束后自行清理）。
 pub fn staging_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("rdl-update-{}", std::process::id()))
+    std::env::temp_dir().join(format!("haprdl-update-{}", std::process::id()))
 }
 
 /// 把路径转成 shell 单引号形式（hapcli 同款）。
@@ -471,12 +471,12 @@ pub fn write_update_helper(
     relaunch_gui: bool,
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(staging).context("无法创建临时目录")?;
-    let script_path = staging.join("rdl-update.sh");
+    let script_path = staging.join("haprdl-update.sh");
     let exe_q = sh_quote(&exe.to_string_lossy());
     let new_bin_q = sh_quote(&new_bin.to_string_lossy());
     let root_q = sh_quote(&root.to_string_lossy());
     let staging_q = sh_quote(&staging.to_string_lossy());
-    let log_q = sh_quote("/tmp/rdl-update.log");
+    let log_q = sh_quote("/tmp/haprdl-update.log");
     let copy_cmd = if cfg!(target_os = "macos") { "ditto" } else { "cp -R" };
     let mut sync_lines = String::new();
     for entry in SYNC_ENTRIES {
@@ -489,15 +489,21 @@ pub fn write_update_helper(
     } else {
         String::new()
     };
-    // 文件夹改名：根目录名是 rust-downloader-<旧版本> 时改成新版本；改了名后面启动要用新路径
+    // 文件夹改名：根目录名是 HapRDL-<旧版本> 或老名字 rust-downloader-<旧版本> 时改成新版本；
+    // 改了名后面启动要用新路径：EXE = 新根目录 + 原可执行文件相对根目录的路径（过渡期老文件还叫 haprdl）
+    let exe_rel = exe
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "target/release/haprdl".to_string());
+    let exe_rel_q = sh_quote(&exe_rel);
     let rename_block = format!(
-        " BASE=$(basename {root_q})\n case \"$BASE\" in\n  rust-downloader-*)\n   NEWROOT=$(dirname {root_q})/rust-downloader-{new_version}\n   if [ \"$NEWROOT\" != {root_q} ]; then mv {root_q} \"$NEWROOT\" && ROOT=\"$NEWROOT\" && EXE=\"$ROOT/target/release/rdl\"; fi\n   ;;\n esac\n"
+        " BASE=$(basename {root_q})\n EXE_REL={exe_rel_q}\n case \"$BASE\" in\n  HapRDL-*|rust-downloader-*)\n   NEWROOT=$(dirname {root_q})/HapRDL-{new_version}\n   if [ \"$NEWROOT\" != {root_q} ]; then mv {root_q} \"$NEWROOT\" && ROOT=\"$NEWROOT\" && EXE=\"$ROOT/$EXE_REL\"; fi\n   ;;\n esac\n"
     );
     let script = format!(
         "#!/bin/sh\n\
          LOG={log_q}\n\
          {{\n\
-         \x20 echo \"== rdl update $(date) ==\"\n\
+         \x20 echo \"== haprdl update $(date) ==\"\n\
          \x20 PID={pid}\n\
          \x20 i=0\n\
          \x20 while kill -0 \"$PID\" 2>/dev/null; do\n\
@@ -545,7 +551,7 @@ pub fn download_and_build(
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).context("无法创建临时目录")?;
     on_stage("正在下载新版本…");
-    let zip_path = staging.join("rust-downloader-main.zip");
+    let zip_path = staging.join("HapRDL-main.zip");
     download_to(&download_url(), &zip_path, cancel, on_progress)?;
     on_stage("正在解压…");
     let src_dir = staging.join("src");
@@ -562,7 +568,7 @@ pub fn download_and_build(
     Ok((new_bin, src_root, staging))
 }
 
-/// 命令行入口：`rdl update` / `rdl update --check`。
+/// 命令行入口：`haprdl update` / `haprdl update --check`。
 pub fn run_cli_update(check_only: bool) -> Result<()> {
     println!("正在检查更新（当前版本 {}）…", current_version());
     match check_for_update()? {
@@ -604,10 +610,12 @@ pub fn run_cli_update(check_only: bool) -> Result<()> {
                 &on_progress,
                 &|stage| println!("{stage}"),
             )?;
-            // 命令行是短命进程：直接原地替换，不用等脚本（Unix 下正在运行的可执行文件也能被替换）。
-            let new_exe = root.join("target").join("release").join("rdl");
-            let _ = std::fs::copy(&new_bin, root.join("target/release/rdl.new"));
-            std::fs::rename(root.join("target/release/rdl.new"), &new_exe)
+            // 命令行是短命进程：直接原地替换当前程序（不管它现在叫 haprdl 还是老名字 rdl），
+            // 不用等脚本（Unix 下正在运行的可执行文件也能被替换）。
+            let new_exe = exe.clone();
+            let tmp_exe = exe.with_extension("new");
+            let _ = std::fs::copy(&new_bin, &tmp_exe);
+            std::fs::rename(&tmp_exe, &new_exe)
                 .or_else(|_| std::fs::copy(&new_bin, &new_exe).map(|_| ()))
                 .context("替换二进制失败")?;
             #[cfg(unix)]
@@ -624,12 +632,12 @@ pub fn run_cli_update(check_only: bool) -> Result<()> {
                     let _ = copy_recursively(&from, &to);
                 }
             }
-            // 文件夹改名（和脚本里同一规则）
+            // 文件夹改名（和脚本里同一规则；老名字 rust-downloader-* 也改成 HapRDL-*）
             if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("rust-downloader-") {
+                if name.starts_with("HapRDL-") || name.starts_with("rust-downloader-") {
                     let new_root = root
                         .parent()
-                        .map(|p| p.join(format!("rust-downloader-{}", info.version)));
+                        .map(|p| p.join(format!("HapRDL-{}", info.version)));
                     if let Some(new_root) = new_root {
                         if new_root != root {
                             let _ = std::fs::rename(&root, &new_root);
@@ -921,7 +929,7 @@ mod tests {
 
     #[test]
     fn cargo_toml_version_reads_package_section_only() {
-        let text = "[package]\nname = \"rdl\"\nversion = \"0.7.3\"\n\n[dependencies]\nreqwest = { version = \"0.12\" }\n";
+        let text = "[package]\nname = \"haprdl\"\nversion = \"0.7.3\"\n\n[dependencies]\nreqwest = { version = \"0.12\" }\n";
         assert_eq!(parse_version_from_cargo_toml(text).as_deref(), Some("0.7.3"));
         let no_pkg = "[dependencies]\nreqwest = { version = \"0.12\" }\n";
         assert_eq!(parse_version_from_cargo_toml(no_pkg), None);
@@ -930,12 +938,19 @@ mod tests {
     #[test]
     fn install_root_detects_target_release_layout() {
         assert_eq!(
-            install_root(Path::new("/Users/gnotihz/Desktop/rust-downloader-0.7.2/target/release/rdl")),
-            PathBuf::from("/Users/gnotihz/Desktop/rust-downloader-0.7.2")
+            install_root(Path::new("/Users/gnotihz/Desktop/HapRDL-0.7.2/target/release/haprdl")),
+            PathBuf::from("/Users/gnotihz/Desktop/HapRDL-0.7.2")
         );
         assert_eq!(
-            install_root(Path::new("/usr/local/bin/rdl")),
+            install_root(Path::new("/usr/local/bin/haprdl")),
             PathBuf::from("/usr/local/bin")
+        );
+        // 过渡期：老名字 rdl 的文件在 target/release 下也要认出来
+        assert_eq!(
+            install_root(Path::new(
+                "/Users/gnotihz/Desktop/rust-downloader-0.7.3/target/release/rdl"
+            )),
+            PathBuf::from("/Users/gnotihz/Desktop/rust-downloader-0.7.3")
         );
     }
 
@@ -947,7 +962,7 @@ mod tests {
 
     #[test]
     fn extract_zip_round_trip_with_top_dir() {
-        let dir = std::env::temp_dir().join(format!("rdl-upd-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("haprdl-upd-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let zip_path = dir.join("main.zip");
@@ -955,15 +970,15 @@ mod tests {
             let file = std::fs::File::create(&zip_path).unwrap();
             let mut w = zip::ZipWriter::new(file);
             let opts = zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
-            w.start_file("rust-downloader-main/Cargo.toml", opts).unwrap();
+            w.start_file("HapRDL-main/Cargo.toml", opts).unwrap();
             w.write_all(b"[package]\nversion = \"9.9.9\"\n").unwrap();
-            w.start_file("rust-downloader-main/src/main.rs", opts).unwrap();
+            w.start_file("HapRDL-main/src/main.rs", opts).unwrap();
             w.write_all(b"fn main() {}\n").unwrap();
             w.finish().unwrap();
         }
         let out = dir.join("out");
         let root = extract_zip(&zip_path, &out).unwrap();
-        assert_eq!(root, out.join("rust-downloader-main"));
+        assert_eq!(root, out.join("HapRDL-main"));
         assert!(root.join("Cargo.toml").is_file());
         assert!(root.join("src/main.rs").is_file());
         // 含 .. 的条目必须拒绝
@@ -1042,17 +1057,17 @@ mod tests {
     /// 假项目是无依赖的最小 cargo 工程，编译十来秒。
     #[test]
     fn full_flow_against_mock_github() {
-        let dir = std::env::temp_dir().join(format!("rdl-upd-flow-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("haprdl-upd-flow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("proj/src")).unwrap();
         std::fs::write(
             dir.join("proj/Cargo.toml"),
-            "[package]\nname = \"rdl\"\nversion = \"9.9.9\"\nedition = \"2021\"\n",
+            "[package]\nname = \"haprdl\"\nversion = \"9.9.9\"\nedition = \"2021\"\n",
         )
         .unwrap();
         std::fs::write(
             dir.join("proj/src/main.rs"),
-            "fn main() { if std::env::args().any(|a| a == \"--version\") { println!(\"rdl 9.9.9\"); } }\n",
+            "fn main() { if std::env::args().any(|a| a == \"--version\") { println!(\"haprdl 9.9.9\"); } }\n",
         )
         .unwrap();
         let zip_path = dir.join("main.zip");
@@ -1061,8 +1076,8 @@ mod tests {
             let mut w = zip::ZipWriter::new(file);
             let opts = zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
             for (name, src) in [
-                ("rust-downloader-main/Cargo.toml", dir.join("proj/Cargo.toml")),
-                ("rust-downloader-main/src/main.rs", dir.join("proj/src/main.rs")),
+                ("HapRDL-main/Cargo.toml", dir.join("proj/Cargo.toml")),
+                ("HapRDL-main/src/main.rs", dir.join("proj/src/main.rs")),
             ] {
                 w.start_file(name, opts).unwrap();
                 let data = std::fs::read(&src).unwrap();
@@ -1074,7 +1089,7 @@ mod tests {
         let mut files = std::collections::HashMap::new();
         files.insert(
             "/Cargo.toml".to_string(),
-            b"[package]\nname = \"rdl\"\nversion = \"9.9.9\"\n".to_vec(),
+            b"[package]\nname = \"haprdl\"\nversion = \"9.9.9\"\n".to_vec(),
         );
         files.insert(
             "/commits".to_string(),
@@ -1082,9 +1097,9 @@ mod tests {
         );
         files.insert("/main.zip".to_string(), zip_bytes);
         let (port, stop) = mock_github(files);
-        std::env::set_var("RDL_UPDATE_CHECK_URL", format!("http://127.0.0.1:{port}/Cargo.toml"));
-        std::env::set_var("RDL_UPDATE_COMMITS_URL", format!("http://127.0.0.1:{port}/commits"));
-        std::env::set_var("RDL_UPDATE_DOWNLOAD_URL", format!("http://127.0.0.1:{port}/main.zip"));
+        std::env::set_var("HAPRDL_UPDATE_CHECK_URL", format!("http://127.0.0.1:{port}/Cargo.toml"));
+        std::env::set_var("HAPRDL_UPDATE_COMMITS_URL", format!("http://127.0.0.1:{port}/commits"));
+        std::env::set_var("HAPRDL_UPDATE_DOWNLOAD_URL", format!("http://127.0.0.1:{port}/main.zip"));
         let info = check_for_update().unwrap().expect("假服务器应报 9.9.9");
         assert_eq!(info.version, "9.9.9");
         assert!(info.notes.contains("fake 9.9.9"));
@@ -1105,22 +1120,22 @@ mod tests {
         assert!(got.iter().any(|s| s.contains("下载")), "应有下载阶段：{got:?}");
         assert!(got.iter().any(|s| s.contains("编译")), "应有编译阶段：{got:?}");
         stop.store(true, AtomicOrdering::Relaxed);
-        std::env::remove_var("RDL_UPDATE_CHECK_URL");
-        std::env::remove_var("RDL_UPDATE_COMMITS_URL");
-        std::env::remove_var("RDL_UPDATE_DOWNLOAD_URL");
+        std::env::remove_var("HAPRDL_UPDATE_CHECK_URL");
+        std::env::remove_var("HAPRDL_UPDATE_COMMITS_URL");
+        std::env::remove_var("HAPRDL_UPDATE_DOWNLOAD_URL");
         let _ = std::fs::remove_dir_all(&staging);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn helper_script_waits_for_pid_and_relaunches_gui() {
-        let staging = PathBuf::from("/tmp/rdl-update-1");
+        let staging = PathBuf::from("/tmp/haprdl-update-1");
         let script = write_update_helper(
             &staging,
-            Path::new("/Users/gnotihz/Desktop/rust-downloader-0.7.2/target/release/rdl"),
-            Path::new("/Users/gnotihz/Desktop/rust-downloader-0.7.2"),
-            Path::new("/tmp/rdl-update-1/src/rust-downloader-main/target/release/rdl"),
-            Path::new("/tmp/rdl-update-1/src/rust-downloader-main"),
+            Path::new("/Users/gnotihz/Desktop/HapRDL-0.7.2/target/release/haprdl"),
+            Path::new("/Users/gnotihz/Desktop/HapRDL-0.7.2"),
+            Path::new("/tmp/haprdl-update-1/src/HapRDL-main/target/release/haprdl"),
+            Path::new("/tmp/haprdl-update-1/src/HapRDL-main"),
             "0.7.3",
             1234,
             true,
@@ -1130,9 +1145,9 @@ mod tests {
         assert!(text.contains("kill -0 \"$PID\""));
         assert!(text.contains("PID=1234"));
         assert!(text.contains("chmod +x"));
-        assert!(text.contains("rust-downloader-0.7.3"));
+        assert!(text.contains("HapRDL-0.7.3"));
         assert!(text.contains("gui"));
-        assert!(text.contains("/tmp/rdl-update.log"));
+        assert!(text.contains("/tmp/haprdl-update.log"));
         let _ = std::fs::remove_file(&script);
     }
 }

@@ -208,7 +208,7 @@ pub async fn suggested_filename(url: &str, auth: Option<&str>) -> Option<String>
         }
     }
     let client = Client::builder()
-        .user_agent("rust-downloader/0.6.5")
+        .user_agent("HapRDL/0.6.5")
         .default_headers(headers)
         .build()
         .ok()?;
@@ -382,7 +382,7 @@ pub async fn download(
         );
     }
     let client = Client::builder()
-        .user_agent("rust-downloader/0.6.5")
+        .user_agent("HapRDL/0.6.5")
         .default_headers(headers)
         .build()?;
     let (total, range_ok, _name) = probe(&client, url).await?;
@@ -666,7 +666,7 @@ mod tests {
         // 20MB 走多线程分段：下到 5MB 就取消，再重跑要从断点续上传完，内容和源文件一致
         let data = test_data(20 * 1024 * 1024);
         let url = start_server(data.clone()).await;
-        let dir = std::env::temp_dir().join(format!("rdl-cancel-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("haprdl-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("file.bin");
@@ -698,7 +698,7 @@ mod tests {
         // 5MB 走单线程：同样能中途取消
         let data = test_data(5 * 1024 * 1024);
         let url = start_server(data).await;
-        let dir = std::env::temp_dir().join(format!("rdl-cancel1-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("haprdl-cancel1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("small.bin");

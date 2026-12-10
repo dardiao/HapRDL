@@ -1,4 +1,4 @@
-//! yt-dlp 解析（V3）：`rdl yt <页面链接>`
+//! yt-dlp 解析（V3）：`haprdl yt <页面链接>`
 //!
 //! 视频站点的真实地址藏在播放器 JS 里，自己解析不现实，
 //! 交给 yt-dlp（它支持 1800+ 站点，和 TDM Fast 一个路子）：
@@ -83,7 +83,7 @@ fn check_ytdlp() -> Result<()> {
     }
 }
 
-/// 应用设置（韬侠的 Cookie 策略 + 界面偏好，存在 ~/.rdl/settings.json，
+/// 应用设置（韬侠的 Cookie 策略 + 界面偏好，存在 ~/.haprdl/settings.json，
 /// GUI、serve、命令行共用，设一次就不用再管）：
 /// - strategy "auto"（默认）：先无 Cookie 直连，被拦截时依次试浏览器
 /// - strategy "browser"：只试指定浏览器，失败再回落到直连
@@ -150,7 +150,30 @@ pub type CookieAttempt = Option<CookieSpec>;
 
 pub fn settings_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".rdl").join("settings.json")
+    PathBuf::from(home).join(".haprdl").join("settings.json")
+}
+
+/// 数据目录改名：~/.rdl → ~/.haprdl。第一次运行时把老目录里的设置和任务搬过来，老目录留着不动。
+pub fn migrate_legacy_data_dir() {
+    let home = match std::env::var("HOME") {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    let legacy = PathBuf::from(&home).join(".rdl");
+    let new = PathBuf::from(&home).join(".haprdl");
+    if !legacy.is_dir() || new.is_dir() {
+        return;
+    }
+    if std::fs::create_dir_all(&new).is_err() {
+        return;
+    }
+    for name in ["settings.json", "tasks.json"] {
+        let src = legacy.join(name);
+        let dst = new.join(name);
+        if src.is_file() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
 }
 
 pub fn load_settings() -> AppSettings {
@@ -620,13 +643,13 @@ pub async fn download_yt(
             // 不报错退出，改走下面的直链 / yt-dlp 原生下载
             Err(e) if e.to_string().contains("fMP4") => {
                 println!("这个 HLS 是 fMP4 分片，流媒体引擎下不了，改走 yt-dlp 原生下载");
-                // stream 引擎可能留了临时目录（.<文件名>-rdl-tmp-<随机>），清理掉
+                // stream 引擎可能留了临时目录（.<文件名>-haprdl-tmp-<随机>），清理掉
                 if let Some(stem) = out_file.file_stem().and_then(|s| s.to_str()) {
                     let parent = out_file
                         .parent()
                         .map(|p| p.to_path_buf())
                         .unwrap_or_else(|| PathBuf::from("."));
-                    let prefix = format!(".{}-rdl-tmp-", stem);
+                    let prefix = format!(".{}-haprdl-tmp-", stem);
                     if let Ok(rd) = std::fs::read_dir(&parent) {
                         for ent in rd.flatten() {
                             if ent.file_name().to_string_lossy().starts_with(&prefix) {
