@@ -26,12 +26,22 @@ pub struct GuiTask {
     pub id: usize,
     pub url: String,
     pub out: String,
-    pub status: String, // 排队 / 下载中 / 完成 / 失败
+    pub status: String, // 排队 / 下载中 / 完成 / 失败 / 已暂停 / 已取消
     pub downloaded: u64,
     pub total: u64,
-    pub speed: String,
+    pub speed: String, // 显示用（"5.60 MB/s"）
+    pub speed_bps: f64, // 原始速度，算剩余时间用
+    pub avg_bps: f64,   // 平均速度，下完显示用
+    pub started_at: Option<Instant>, // 这次开始下的时间（算平均速度）
+    pub finished_at: Option<u64>, // 下完的本地时间戳（秒），显示“完成 14:32”
     pub error: String,
-    pub sniffed: bool,
+    pub sniffed: bool, // 嗅探来的（serve 在下，GUI 只显示，不能暂停/取消）
+    pub yt_page: bool, // 视频页面（走 yt-dlp 解析），重试时要原样传回去
+    pub threads: usize,
+    pub limit: String,
+    pub paused: bool,    // 用户点了暂停（ worker 看到就停，状态变“已暂停”）
+    pub cancelled: bool, // 用户点了取消（ worker 看到就停，状态变“已取消”，部分文件删掉）
+    pub cancel: Arc<std::sync::atomic::AtomicBool>, // 传给引擎/流媒体/yt-dlp 的取消标志
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -113,6 +123,8 @@ impl DownloaderApp {
                 Err(_) => return,
             };
             let client = reqwest::Client::new();
+            // 嗅探任务的速度是两次轮询的已下字节数之差算出来的（serve 只给总量）
+            let mut last: std::collections::HashMap<usize, (Instant, u64)> = std::collections::HashMap::new();
             loop {
                 let res: Result<Vec<ServeTaskJson>, _> = rt.block_on(async {
                     let resp = client
@@ -132,6 +144,26 @@ impl DownloaderApp {
                         let mut tasks = tasks_poll.lock().unwrap();
                         for s in list {
                             if let Some(t) = tasks.iter_mut().find(|t| t.sniffed && t.id == s.id as usize) {
+                                let was_done = t.status == "完成";
+                                // 速度：两次轮询之间多下了多少字节
+                                if s.status == "下载中" {
+                                    let now = Instant::now();
+                                    if let Some((t0, b0)) = last.get(&t.id) {
+                                        let dt = now.duration_since(*t0).as_secs_f64();
+                                        let db = s.downloaded.saturating_sub(*b0) as f64;
+                                        if dt > 0.0 {
+                                            t.speed_bps = db / dt;
+                                            t.speed = fmt_speed(t.speed_bps);
+                                        }
+                                    }
+                                    last.insert(t.id, (now, s.downloaded));
+                                } else {
+                                    t.speed_bps = 0.0;
+                                    t.speed = String::new();
+                                }
+                                if !was_done && s.status == "完成" {
+                                    t.finished_at = Some(now_unix());
+                                }
                                 t.status = s.status.clone();
                                 t.downloaded = s.downloaded;
                                 t.total = s.total;
@@ -140,12 +172,22 @@ impl DownloaderApp {
                                     id: s.id as usize,
                                     url: s.url,
                                     out: s.output,
-                                    status: s.status,
+                                    status: s.status.clone(),
                                     downloaded: s.downloaded,
                                     total: s.total,
                                     speed: String::new(),
+                                    speed_bps: 0.0,
+                                    avg_bps: 0.0,
+                                    started_at: None,
+                                    finished_at: if s.status == "完成" { Some(now_unix()) } else { None },
                                     error: String::new(),
                                     sniffed: true,
+                                    yt_page: false,
+                                    threads: 8,
+                                    limit: String::new(),
+                                    paused: false,
+                                    cancelled: false,
+                                    cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                 });
                             }
                         }
@@ -300,14 +342,9 @@ impl DownloaderApp {
         // 没填保存到 → 标题.mp4 存当前目录；填了文件夹 → 标题.mp4 存进去；
         // 填了完整文件路径 → 就用那个名字。
         let yt_page = self.yt_page;
-        // 解锁按设置里的策略来（默认自动：先直连，被拦截时依次试浏览器）；
-        // 只在视频页面模式下用。注意：浏览器里登录了不等于 yt-dlp 能用——
-        // 必须显式传 Cookie 才行。
-        let attempts = if yt_page {
-            yt::cookie_attempts(&self.auth)
-        } else {
-            vec![None]
-        };
+        // 解锁按设置里的策略来（默认自动：先直连，被拦截时依次试浏览器），
+        // 真正下的时候才按当前设置算；只在视频页面模式下用。
+        // 注意：浏览器里登录了不等于 yt-dlp 能用——必须显式传 Cookie 才行。
         if yt_page
             && self.auth.strategy == "browser"
             && ["chrome", "edge", "chromium"].contains(&self.auth.browser.as_str())
@@ -340,8 +377,6 @@ impl DownloaderApp {
         };
         let id = self.next_id;
         self.next_id += 1;
-        let threads = self.threads;
-        let limit_str = self.limit_input.trim().to_string();
         {
             let mut tasks = self.tasks.lock().unwrap();
             tasks.push(GuiTask {
@@ -352,14 +387,75 @@ impl DownloaderApp {
                 downloaded: 0,
                 total: 0,
                 speed: String::new(),
+                speed_bps: 0.0,
+                avg_bps: 0.0,
+                started_at: None,
+                finished_at: None,
                 error: String::new(),
                 sniffed: false,
+                yt_page,
+                threads: self.threads,
+                limit: self.limit_input.trim().to_string(),
+                paused: false,
+                cancelled: false,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
         }
         self.log(format!("开始：{} -> {}", url, out));
+        self.spawn_download(id, true, name_derived, yt_out);
+    }
+
+    /// 真正跑一个任务的后台线程（新建和重试 / 继续都走这里）。
+    /// first = 第一次下：问服务器要 Content-Disposition 真名；
+    /// 重试 / 继续：直接用任务里已有的保存路径（直链靠 .part/.json 断点续传，
+    /// yt-dlp 靠它自己的 .part；流媒体没有断点续传，继续 = 从头重下）。
+    fn spawn_download(&self, id: usize, first: bool, name_derived: bool, yt_out: Option<PathBuf>) {
         let tasks = self.tasks.clone();
         let log = self.log.clone();
+        let (url, out, yt_page, threads, limit_str, cancel) = {
+            let t = tasks.lock().unwrap();
+            match t.iter().find(|t| t.id == id) {
+                Some(task) => (
+                    task.url.clone(),
+                    task.out.clone(),
+                    task.yt_page,
+                    task.threads,
+                    task.limit.clone(),
+                    task.cancel.clone(),
+                ),
+                None => return,
+            }
+        };
+        let attempts = if yt_page {
+            yt::cookie_attempts(&self.auth)
+        } else {
+            vec![None]
+        };
         std::thread::spawn(move || {
+            // 刚被点了暂停（比如“全部暂停”抢在线程启动前）：不下，保持“已暂停”
+            {
+                let t = tasks.lock().unwrap();
+                if let Some(task) = t.iter().find(|t| t.id == id) {
+                    if task.paused {
+                        return;
+                    }
+                }
+            }
+            // 开跑：状态、速度、计时都归零，取消标志也归零（上次暂停时置过位）
+            {
+                let mut t = tasks.lock().unwrap();
+                if let Some(task) = t.iter_mut().find(|t| t.id == id) {
+                    task.status = "下载中".to_string();
+                    task.error = String::new();
+                    task.speed = String::new();
+                    task.speed_bps = 0.0;
+                    task.started_at = Some(Instant::now());
+                    task.finished_at = None;
+                    task.paused = false;
+                    task.cancelled = false;
+                    task.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -387,8 +483,8 @@ impl DownloaderApp {
                 let auth = if is_hf { hf::token() } else { None };
                 // 文件名是程序自己拼的（没填保存到，或填的是文件夹）：
                 // 问服务器要 Content-Disposition 里的真名，比如链接 /1109824?… 实际是 xxx.exe
-                // 视频页面不问这个，文件名由 yt-dlp 按视频标题定
-                if !yt_page && !is_stream && name_derived {
+                // 视频页面不问这个，文件名由 yt-dlp 按视频标题定；重试也不问，路径已经定了
+                if first && !yt_page && !is_stream && name_derived {
                     if let Some(suggested) = engine::suggested_filename(&url, auth.as_deref()).await {
                         let cur = out_path
                             .file_name()
@@ -402,7 +498,11 @@ impl DownloaderApp {
                         }
                     }
                 }
-                set_status(&tasks, id, "下载中", "");
+                if !first && is_stream {
+                    log.lock().unwrap().push(
+                        "流媒体没有断点续传，这次从头开始下。".to_string(),
+                    );
+                }
                 let start = Instant::now();
                 let last = Arc::new(Mutex::new((Instant::now(), 0u64)));
                 let tasks_cb = tasks.clone();
@@ -410,7 +510,11 @@ impl DownloaderApp {
                     let mut t = tasks_cb.lock().unwrap();
                     if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                         task.downloaded = cur;
-                        task.total = total;
+                        // 分段下载的 worker 回调传 total=0（只有开头的探测给真总量）：
+                        // 0 不能覆盖掉已知的总量，不然进度条和剩余时间全程出不来
+                        if total > 0 {
+                            task.total = total;
+                        }
                         let mut g = last.lock().unwrap();
                         let now = Instant::now();
                         let dt = now.duration_since(g.0).as_secs_f64();
@@ -418,6 +522,7 @@ impl DownloaderApp {
                         if dt >= 0.5 {
                             let speed = if dt > 0.0 { db / dt } else { 0.0 };
                             task.speed = fmt_speed(speed);
+                            task.speed_bps = speed;
                             *g = (now, cur);
                         }
                     }
@@ -426,13 +531,13 @@ impl DownloaderApp {
                 let res = if yt_page {
                     // 视频页面：yt-dlp 解析，默认上限 1080p（和命令行 rdl yt 一样）；
                     // 进度回写到任务行（m3u8 / 直链两档有，yt-dlp 原生合并那档没有）
-                    yt::download_yt(&url, &yt_out, threads, &lim_opt, 1080, attempts, Some(cb.clone())).await
+                    yt::download_yt(&url, &yt_out, threads, &lim_opt, 1080, attempts, Some(cb.clone()), Some(cancel.clone())).await
                 } else if is_stream {
-                    stream::download_stream(&url, &out_path, threads, None, lim.clone(), cb)
+                    stream::download_stream(&url, &out_path, threads, None, lim.clone(), cb, Some(cancel.clone()))
                         .await
                         .map(|_| out_path.clone())
                 } else {
-                    engine::download(&url, &out_path, threads, cb, lim.clone(), auth.as_deref()).await
+                    engine::download(&url, &out_path, threads, cb, lim.clone(), auth.as_deref(), Some(cancel.clone())).await
                 };
                 if let Some(h) = refill {
                     h.abort();
@@ -448,19 +553,260 @@ impl DownloaderApp {
                                 p.file_name().unwrap_or_default().to_string_lossy()
                             ));
                         }
-                        set_status(&tasks, id, "完成", "");
+                        // 平均速度 = 总量 / 用时（yt-dlp 原生那档没进度，总量是 0，就不显示平均）
+                        let avg = {
+                            let t = tasks.lock().unwrap();
+                            match t.iter().find(|t| t.id == id) {
+                                Some(task) => {
+                                    let el = task.started_at.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+                                    if el > 0.0 && task.total > 0 {
+                                        task.total as f64 / el
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                None => 0.0,
+                            }
+                        };
+                        set_done(&tasks, id, avg);
                         // 日志里写绝对路径，省得再找文件在哪
                         let abs = std::path::absolute(&p).unwrap_or(p);
                         let mut log = log.lock().unwrap();
                         log.push(format!("完成：{}", abs.display()));
                     }
                     Err(e) => {
-                        set_status(&tasks, id, "失败", &format!("{}", e));
+                        // 停下来的原因看任务上的标志：暂停 / 取消 / 真失败
+                        let mut t = tasks.lock().unwrap();
+                        if let Some(task) = t.iter_mut().find(|t| t.id == id) {
+                            if task.cancelled {
+                                task.status = "已取消".to_string();
+                                task.error = String::new();
+                                // 部分文件删掉（直链的 .part/.json、yt-dlp 的 .part）
+                                let _ = std::fs::remove_file(engine::TaskState::part_path(&out_path));
+                                let _ = std::fs::remove_file(engine::TaskState::state_path(&out_path));
+                                let _ = std::fs::remove_file(format!("{}.part", out_path.display()));
+                            } else if task.paused {
+                                task.status = "已暂停".to_string();
+                                task.error = String::new();
+                            } else {
+                                task.status = "失败".to_string();
+                                task.error = format!("{}", e);
+                            }
+                            task.speed_bps = 0.0;
+                            task.speed = String::new();
+                        }
                     }
                 }
             });
         });
     }
+
+    /// 失败 / 已取消的任务重试：状态回“排队”，保存路径不变，断点续传接着下
+    fn retry_task(&self, id: usize) {
+        let (yt_page, out) = {
+            let t = self.tasks.lock().unwrap();
+            match t.iter().find(|t| t.id == id) {
+                Some(task) => (task.yt_page, task.out.clone()),
+                None => return,
+            }
+        };
+        {
+            let mut t = self.tasks.lock().unwrap();
+            if let Some(task) = t.iter_mut().find(|t| t.id == id) {
+                task.status = "排队".to_string();
+                task.error = String::new();
+                task.paused = false;
+                task.cancelled = false;
+            }
+        }
+        let yt_out = if yt_page { Some(PathBuf::from(&out)) } else { None };
+        self.spawn_download(id, false, false, yt_out);
+    }
+
+    /// 已暂停的任务继续：和重试一样，断点续传接着下
+    fn resume_task(&self, id: usize) {
+        self.retry_task(id);
+    }
+
+    /// 正在下载的任务暂停：置标志，引擎 / 流媒体 / yt-dlp 在下一个检查点停下
+    fn pause_task(&self, id: usize) {
+        let mut t = self.tasks.lock().unwrap();
+        if let Some(task) = t.iter_mut().find(|t| t.id == id) {
+            if task.status == "下载中" {
+                task.paused = true;
+                task.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            if task.status == "排队" {
+                // 线程还没起来：直接标已暂停，线程起来看到标志就不会下
+                task.paused = true;
+                task.status = "已暂停".to_string();
+                task.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// 取消：正在下的停掉并删部分文件；已暂停的没有线程在跑，直接标已取消并删部分文件
+    fn cancel_task(&self, id: usize) {
+        let (out, was_downloading) = {
+            let mut t = self.tasks.lock().unwrap();
+            match t.iter_mut().find(|t| t.id == id) {
+                Some(task) if task.status == "下载中" => {
+                    task.cancelled = true;
+                    task.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    (task.out.clone(), true)
+                }
+                Some(task) if task.status == "已暂停" => {
+                    task.status = "已取消".to_string();
+                    task.error = String::new();
+                    (task.out.clone(), false)
+                }
+                _ => return,
+            }
+        };
+        if !was_downloading {
+            let out_path = PathBuf::from(&out);
+            let _ = std::fs::remove_file(engine::TaskState::part_path(&out_path));
+            let _ = std::fs::remove_file(engine::TaskState::state_path(&out_path));
+            let _ = std::fs::remove_file(format!("{}.part", out_path.display()));
+        }
+    }
+
+    /// 从列表里删掉一行：正在下的先停（部分文件留着，下次加回来还能断点续传）
+    fn delete_task(&self, id: usize) {
+        {
+            let mut t = self.tasks.lock().unwrap();
+            if let Some(task) = t.iter_mut().find(|t| t.id == id) {
+                task.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            t.retain(|t| t.id != id);
+        }
+        self.log(format!("已删除任务 #{}", id));
+    }
+
+    fn pause_all(&self) {
+        let mut n = 0;
+        let mut t = self.tasks.lock().unwrap();
+        for task in t.iter_mut() {
+            if task.sniffed {
+                continue;
+            }
+            if task.status == "下载中" {
+                task.paused = true;
+                task.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                n += 1;
+            } else if task.status == "排队" {
+                task.paused = true;
+                task.status = "已暂停".to_string();
+                task.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                n += 1;
+            }
+        }
+        drop(t);
+        if n > 0 {
+            self.log(format!("已暂停 {} 个", n));
+        }
+    }
+
+    fn resume_all(&self) {
+        let ids: Vec<usize> = {
+            let t = self.tasks.lock().unwrap();
+            t.iter()
+                .filter(|t| !t.sniffed && t.status == "已暂停")
+                .map(|t| t.id)
+                .collect()
+        };
+        for id in ids {
+            self.resume_task(id);
+        }
+    }
+
+}
+
+/// 当前本地时间戳（秒），记“完成 14:32”用
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 时间戳 → "14:32"（下载完成时间那列用，本地时区）
+fn fmt_clock(ts: u64) -> String {
+    chrono::DateTime::from_timestamp(ts as i64, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_else(|| "--".to_string())
+}
+
+/// 剩余秒数 → "剩余 45秒" / "剩余 3分20秒" / "剩余 1小时5分"
+fn fmt_eta_secs(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "剩余 --".to_string();
+    }
+    let s = secs as u64;
+    if s < 60 {
+        format!("剩余 {}秒", s)
+    } else if s < 3600 {
+        format!("剩余 {}分{}秒", s / 60, s % 60)
+    } else {
+        format!("剩余 {}小时{}分", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// 任务行的剩余时间 / 完成时间那段文字：下着显示剩余，停了显示状态，下完显示完成几点
+fn eta_text(t: &GuiTask) -> String {
+    match t.status.as_str() {
+        "下载中" => {
+            if t.total > t.downloaded && t.speed_bps > 0.0 {
+                fmt_eta_secs((t.total - t.downloaded) as f64 / t.speed_bps)
+            } else {
+                "剩余 --".to_string()
+            }
+        }
+        "完成" => match t.finished_at {
+            Some(ts) => format!("完成 {}", fmt_clock(ts)),
+            None => "已完成".to_string(),
+        },
+        "已暂停" => "已暂停".to_string(),
+        "已取消" => "已取消".to_string(),
+        "失败" => "失败".to_string(),
+        _ => "--".to_string(),
+    }
+}
+
+/// 下完：状态变“完成”，记下完成时间和平均速度
+fn set_done(tasks: &Arc<Mutex<Vec<GuiTask>>>, id: usize, avg_bps: f64) {
+    let mut t = tasks.lock().unwrap();
+    if let Some(task) = t.iter_mut().find(|t| t.id == id) {
+        task.status = "完成".to_string();
+        task.avg_bps = avg_bps;
+        task.finished_at = Some(now_unix());
+        task.speed_bps = 0.0;
+        task.speed = String::new();
+    }
+}
+
+/// 小图标按钮：在按钮里画一个文件夹（内嵌字体没有 📂 这个符号，画出来最稳）。
+/// 点一下在文件管理器里定位到文件；文件不存在就灰掉。
+fn folder_icon_button(ui: &mut egui::Ui, enabled: bool, tip: &str) -> egui::Response {
+    let resp = ui.add_enabled(enabled, egui::Button::new("").min_size(egui::vec2(24.0, 18.0)));
+    let rect = resp.rect.shrink(5.0);
+    let color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let painter = ui.painter();
+    // 文件夹：左上一个小翻边 + 下面一个框
+    let tab_w = rect.width() * 0.45;
+    let tab = egui::Rect::from_min_size(rect.min, egui::vec2(tab_w, 4.0));
+    let body = egui::Rect::from_min_size(
+        egui::pos2(rect.min.x, rect.min.y + 3.0),
+        egui::vec2(rect.width(), rect.height() - 3.0),
+    );
+    painter.rect_filled(tab, 1.0, color);
+    painter.rect_stroke(body, 1.0, egui::Stroke::new(1.2, color), egui::StrokeKind::Middle);
+    resp.on_hover_text(tip)
 }
 
 /// 任务的保存路径（可能是相对路径）转绝对路径：相对路径按 GUI 自己的当前目录算
@@ -543,6 +889,16 @@ fn set_out(tasks: &Arc<Mutex<Vec<GuiTask>>>, id: usize, out: &str) {
     if let Some(task) = t.iter_mut().find(|t| t.id == id) {
         task.out = out.to_string();
     }
+}
+
+/// 任务行里点的按钮：画的时候先记下来，画完再统一处理
+enum RowAction {
+    Locate(usize),
+    Pause(usize),
+    Resume(usize),
+    Retry(usize),
+    Cancel(usize),
+    Delete(usize),
 }
 
 impl eframe::App for DownloaderApp {
@@ -721,6 +1077,28 @@ impl eframe::App for DownloaderApp {
                 if ui.checkbox(&mut self.serve_autostart, "打开就启动嗅探").changed() {
                     self.settings_dirty = true;
                 }
+                if ui.button("全部暂停").clicked() {
+                    self.pause_all();
+                }
+                if ui.button("全部继续").clicked() {
+                    self.resume_all();
+                }
+                // 汇总：共几个、下着几个、下完几个、总速度
+                let (n, down, done, total_speed) = {
+                    let tasks = self.tasks.lock().unwrap();
+                    let n = tasks.len();
+                    let down = tasks.iter().filter(|t| t.status == "下载中").count();
+                    let done = tasks.iter().filter(|t| t.status == "完成").count();
+                    let total_speed: f64 = tasks.iter().filter(|t| t.status == "下载中").map(|t| t.speed_bps).sum();
+                    (n, down, done, total_speed)
+                };
+                ui.label(format!(
+                    "共 {} 个 · 下载中 {} · 已完成 {} · 总速度 {}",
+                    n,
+                    down,
+                    done,
+                    fmt_speed(total_speed)
+                ));
             });
             ui.horizontal(|ui| {
                 ui.label("浏览器扩展：");
@@ -741,8 +1119,10 @@ impl eframe::App for DownloaderApp {
                 if tasks.is_empty() {
                     ui.label("还没有任务。");
                 }
+                // 行里点的按钮先记下来，画完再统一处理（画的时候不能改 self）
+                let mut actions: Vec<RowAction> = Vec::new();
                 for t in &tasks {
-                    // 右键菜单：在访达中显示 / 复制文件路径
+                    let abs = absolute_out(&t.out);
                     let resp = ui.group(|ui| {
                         // 第一行：状态 + 文件名——列表里列的是文件，不是链接
                         ui.horizontal(|ui| {
@@ -756,18 +1136,88 @@ impl eframe::App for DownloaderApp {
                                 .unwrap_or_else(|| t.out.clone());
                             ui.label(egui::RichText::new(name).strong());
                         });
+                        // 第二行：进度 + 速度 + 剩余/完成时间；右边是这一行的操作按钮
                         ui.horizontal(|ui| {
                             if t.total > 0 {
-                                ui.label(format!(
-                                    "{:.1}%  {}/{}  {}",
+                                let mut line = format!(
+                                    "{:.1}%  {}/{}",
                                     t.downloaded as f64 / t.total as f64 * 100.0,
                                     human_size(t.downloaded),
                                     human_size(t.total),
-                                    t.speed
-                                ));
+                                );
+                                if t.status == "下载中" {
+                                    line.push_str(&format!("  {}  {}", t.speed, eta_text(t)));
+                                } else if t.status == "完成" {
+                                    line.push_str(&format!("  {}", eta_text(t)));
+                                    if t.avg_bps > 0.0 {
+                                        line.push_str(&format!("  平均 {}", fmt_speed(t.avg_bps)));
+                                    }
+                                } else if t.status == "已暂停" || t.status == "已取消" {
+                                    line.push_str(&format!("  {}", eta_text(t)));
+                                }
+                                ui.label(line);
                             } else if t.downloaded > 0 {
                                 ui.label(format!("{}  {}", human_size(t.downloaded), t.speed));
                             }
+                            // 右边按钮（right_to_left 里先加的在最右，倒着加才是想要的顺序）
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if t.sniffed {
+                                    // 嗅探来的任务是 serve 在下，GUI 只给定位
+                                    if folder_icon_button(ui, true, "在文件管理器里定位到文件（文件还没下好就打开所在文件夹）").clicked() {
+                                        actions.push(RowAction::Locate(t.id));
+                                    }
+                                } else {
+                                    match t.status.as_str() {
+                                        "排队" => {
+                                            if ui.button("删除").clicked() {
+                                                actions.push(RowAction::Delete(t.id));
+                                            }
+                                        }
+                                        "下载中" => {
+                                            if ui.button("取消").clicked() {
+                                                actions.push(RowAction::Cancel(t.id));
+                                            }
+                                            if ui.button("暂停").clicked() {
+                                                actions.push(RowAction::Pause(t.id));
+                                            }
+                                            if folder_icon_button(ui, true, "在文件管理器里定位到文件（文件还没下好就打开所在文件夹）").clicked() {
+                                                actions.push(RowAction::Locate(t.id));
+                                            }
+                                        }
+                                        "已暂停" => {
+                                            if ui.button("删除").clicked() {
+                                                actions.push(RowAction::Delete(t.id));
+                                            }
+                                            if ui.button("取消").clicked() {
+                                                actions.push(RowAction::Cancel(t.id));
+                                            }
+                                            if ui.button("继续").clicked() {
+                                                actions.push(RowAction::Resume(t.id));
+                                            }
+                                            if folder_icon_button(ui, true, "在文件管理器里定位到文件").clicked() {
+                                                actions.push(RowAction::Locate(t.id));
+                                            }
+                                        }
+                                        "完成" => {
+                                            if ui.button("删除").clicked() {
+                                                actions.push(RowAction::Delete(t.id));
+                                            }
+                                            if folder_icon_button(ui, true, "在文件管理器里定位到文件").clicked() {
+                                                actions.push(RowAction::Locate(t.id));
+                                            }
+                                        }
+                                        "失败" | "已取消" => {
+                                            if ui.button("删除").clicked() {
+                                                actions.push(RowAction::Delete(t.id));
+                                            }
+                                            if ui.button("重试").clicked() {
+                                                actions.push(RowAction::Retry(t.id));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            });
                         });
                         if t.total > 0 {
                             ui.add(egui::ProgressBar::new(t.downloaded as f32 / t.total as f32).show_percentage());
@@ -778,31 +1228,43 @@ impl eframe::App for DownloaderApp {
                         // 链接放下面，灰色小字：还在，但不再是主角
                         ui.label(egui::RichText::new(&t.url).small().weak());
                     });
+                    // 右键菜单：只剩复制文件路径（定位已经是行里的图标按钮了，不用右键找）
                     resp.response.context_menu(|ui| {
-                        let abs = absolute_out(&t.out);
                         ui.label(format!("位置：{}", abs.display()));
-                        let exists = abs.exists();
-                        let reveal_label = if cfg!(target_os = "macos") {
-                            "在访达中显示"
-                        } else if cfg!(target_os = "windows") {
-                            "在资源管理器中显示"
-                        } else {
-                            "打开所在文件夹"
-                        };
-                        if ui.add_enabled(exists, egui::Button::new(reveal_label)).clicked() {
-                            reveal_in_file_manager(&abs);
-                            ui.close_menu();
-                        }
                         if ui.button("复制文件路径").clicked() {
                             ui.ctx().copy_text(abs.display().to_string());
                             ui.close_menu();
                         }
-                        if !exists {
-                            ui.label("文件还不存在（可能还在下载，或保存在别处）");
-                        }
                     });
                 }
+                // 处理行里点的按钮
+                for a in actions {
+                    match a {
+                        RowAction::Locate(id) => {
+                            let abs = self
+                                .tasks
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .find(|t| t.id == id)
+                                .map(|t| absolute_out(&t.out));
+                            if let Some(abs) = abs {
+                                if abs.exists() {
+                                    reveal_in_file_manager(&abs);
+                                } else if let Some(parent) = abs.parent() {
+                                    open_path(parent);
+                                }
+                            }
+                        }
+                        RowAction::Pause(id) => self.pause_task(id),
+                        RowAction::Resume(id) => self.resume_task(id),
+                        RowAction::Retry(id) => self.retry_task(id),
+                        RowAction::Cancel(id) => self.cancel_task(id),
+                        RowAction::Delete(id) => self.delete_task(id),
+                    }
+                }
             });
+
             ui.separator();
             ui.label("日志：");
             egui::ScrollArea::vertical().max_height(120.0).stick_to_bottom(true).show(ui, |ui| {

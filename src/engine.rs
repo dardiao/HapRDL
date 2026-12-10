@@ -23,8 +23,20 @@ use reqwest::header::{CONTENT_LENGTH, RANGE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// 取消标志：GUI 点了暂停 / 取消时置位，下载循环每块数据都查一次，立刻停。
+/// None = 没人能取消（命令行、serve），行为和原来一样。
+/// 停了之后返回的错只是个信号——调用方看任务上 paused / cancelled 两个标志来定状态是“已暂停”还是“已取消”，
+/// 真的下载失败才按失败处理。
+pub fn is_cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel.as_ref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
+pub fn stopped_err() -> anyhow::Error {
+    anyhow!("下载已停止")
+}
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
@@ -290,6 +302,7 @@ async fn download_segment(
     shared: Arc<std::sync::Mutex<Vec<Segment>>>,
     seg_idx: usize,
     limiter: Option<Arc<RateLimiter>>,
+    cancel: &Option<Arc<AtomicBool>>,
 ) -> Result<Segment> {
     let mut seg = seg;
     let mut attempt = 0;
@@ -326,6 +339,9 @@ async fn download_segment(
         file.seek(std::io::SeekFrom::Start(start)).await?;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
+            if is_cancelled(cancel) {
+                return Err(stopped_err());
+            }
             let chunk = chunk.context("读取分段数据失败")?;
             // 限速：在写盘前拿令牌，拿不到就等；下一块数据也会被拖住，
             // 所以实际速度就是限速（全局共享，多线程加起来不超过限速）
@@ -355,6 +371,7 @@ pub async fn download(
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
     limiter: Option<Arc<RateLimiter>>,
     auth: Option<&str>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PathBuf> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = auth {
@@ -373,7 +390,7 @@ pub async fn download(
 
     // 小文件 / 不支持 Range / 未知大小：单线程 + Range 续传
     if total == 0 || !range_ok || total < 8 * 1024 * 1024 || threads <= 1 {
-        let p = download_single(&client, url, out, &part, total, progress_cb, limiter).await?;
+        let p = download_single(&client, url, out, &part, total, progress_cb, limiter, &cancel).await?;
         return complete_extension(&p).await;
     }
 
@@ -449,6 +466,7 @@ pub async fn download(
         let sh = shared.clone();
         let q = queue.clone();
         let lim = limiter.clone();
+        let cancel = cancel.clone();
         handles.push(tokio::spawn(async move {
             loop {
                 let idx = {
@@ -465,11 +483,15 @@ pub async fn download(
                     let g = sh.lock().map_err(|_| anyhow!("段状态锁中毒"))?;
                     g[idx].clone()
                 };
-                // 每片最多重试 3 次，重试从共享状态的最新 done 开始
+                // 每片最多重试 3 次，重试从共享状态的最新 done 开始；
+                // 点了暂停/取消不重试，直接停（不然每片还要白等 3 次）
                 let mut last_err = None;
                 let mut ok = false;
                 for _ in 0..3 {
-                    match download_segment(c.clone(), u.clone(), seg.clone(), p.clone(), d.clone(), cb.clone(), sh.clone(), idx, lim.clone()).await {
+                    if is_cancelled(&cancel) {
+                        return Err(stopped_err());
+                    }
+                    match download_segment(c.clone(), u.clone(), seg.clone(), p.clone(), d.clone(), cb.clone(), sh.clone(), idx, lim.clone(), &cancel).await {
                         Ok(_) => {
                             ok = true;
                             break;
@@ -486,15 +508,31 @@ pub async fn download(
             }
         }));
     }
-    for h in handles.into_iter() {
-        h.await??;
+    // 等所有 worker：一个失败（或点了暂停/取消）就让其余的也停下，
+    // 别让它们在后台继续写 .part；最后不管成败都落盘一次，
+    // 不然暂停 1 秒内重跑会丢进度（平时是 saver 每秒才落盘）。
+    let mut first_err: Option<anyhow::Error> = None;
+    for h in handles {
+        if first_err.is_none() {
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => first_err = Some(e),
+                Err(e) => first_err = Some(anyhow!("worker 任务异常：{}", e)),
+            }
+        } else {
+            h.abort();
+            let _ = h.await;
+        }
     }
     saver.abort();
     // 最终状态以共享状态为准（段内进度也已同步进来）
     if let Ok(g) = shared.lock() {
         state.segments = g.clone();
     }
-    state.save(out)?;
+    let _ = state.save(out);
+    if let Some(e) = first_err {
+        return Err(e);
+    }
     // 校验总量
     let got = state.downloaded();
     if got != total {
@@ -513,6 +551,7 @@ async fn download_single(
     total: u64,
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
     limiter: Option<Arc<RateLimiter>>,
+    cancel: &Option<Arc<AtomicBool>>,
 ) -> Result<PathBuf> {
     let already = if part.exists() {
         tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0)
@@ -544,6 +583,9 @@ async fn download_single(
     let downloaded = Arc::new(AtomicU64::new(base));
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
+        if is_cancelled(cancel) {
+            return Err(stopped_err());
+        }
         let chunk = chunk?;
         if let Some(l) = &limiter {
             l.acquire(chunk.len() as u64).await;
@@ -558,4 +600,118 @@ async fn download_single(
     tokio::fs::rename(part, out).await?;
     let _ = std::fs::remove_file(TaskState::state_path(out));
     Ok(out.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+    use std::sync::atomic::AtomicBool;
+
+    /// 本地 Range 服务器：确定性内容，支持 HEAD + Range 206，专门测暂停/续传。
+    fn test_data(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    async fn serve_range(
+        headers: HeaderMap,
+        axum::extract::State(data): axum::extract::State<Arc<Vec<u8>>>,
+    ) -> Response {
+        let total = data.len() as u64;
+        let mut hm = HeaderMap::new();
+        hm.insert("accept-ranges", "bytes".parse().unwrap());
+        hm.insert("content-length", total.to_string().parse().unwrap());
+        if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok()) {
+            // bytes=start-end
+            let spec = r.strip_prefix("bytes=").unwrap_or("");
+            let mut it = spec.split('-');
+            let start: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let end: u64 = it
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(total - 1)
+                .min(total - 1);
+            hm.insert(
+                "content-range",
+                format!("bytes {}-{}/{}", start, end, total).parse().unwrap(),
+            );
+            hm.insert("content-length", (end - start + 1).to_string().parse().unwrap());
+            let body = data[start as usize..=end as usize].to_vec();
+            return (StatusCode::PARTIAL_CONTENT, hm, Body::from(body)).into_response();
+        }
+        (StatusCode::OK, hm, Body::from(data.to_vec())).into_response()
+    }
+
+    async fn start_server(data: Vec<u8>) -> String {
+        let app = axum::Router::new()
+            .route("/file.bin", get(serve_range))
+            .with_state(Arc::new(data));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{}/file.bin", addr)
+    }
+
+    fn noop_cb() -> Arc<dyn Fn(u64, u64) + Send + Sync> {
+        Arc::new(|_, _| {})
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_download_then_resume() {
+        // 20MB 走多线程分段：下到 5MB 就取消，再重跑要从断点续上传完，内容和源文件一致
+        let data = test_data(20 * 1024 * 1024);
+        let url = start_server(data.clone()).await;
+        let dir = std::env::temp_dir().join(format!("rdl-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("file.bin");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let cb: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |cur, _| {
+            if cur > 5 * 1024 * 1024 {
+                cancel_cb.store(true, Ordering::Relaxed);
+            }
+        });
+        let r = download(&url, &out, 4, cb, None, None, Some(cancel)).await;
+        assert!(r.is_err(), "取消后 download 应该返回 Err");
+        // .part 是预分配满大小的，看长度没用；断点状态在 .json 里
+        let state = TaskState::load(&out).expect("断点 .json 应该还在");
+        let got = state.downloaded();
+        assert!(got > 0 && got < 20 * 1024 * 1024, "断点状态应该是没下完的部分，实际 {}", got);
+
+        // 不取消重跑：从断点续传，下完内容一致
+        let r2 = download(&url, &out, 4, noop_cb(), None, None, None).await;
+        assert!(r2.is_ok(), "续传应该成功：{:?}", r2.err());
+        let got = std::fs::read(&out).unwrap();
+        assert_eq!(got, data, "续传后的文件内容必须和源文件一致");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_single_thread_path() {
+        // 5MB 走单线程：同样能中途取消
+        let data = test_data(5 * 1024 * 1024);
+        let url = start_server(data).await;
+        let dir = std::env::temp_dir().join(format!("rdl-cancel1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("small.bin");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let cb: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |cur, _| {
+            if cur > 1024 * 1024 {
+                cancel_cb.store(true, Ordering::Relaxed);
+            }
+        });
+        let r = download(&url, &out, 1, cb, None, None, Some(cancel)).await;
+        assert!(r.is_err(), "单线程取消后也应该返回 Err");
+        assert!(!out.exists(), "单线程取消后成品文件不应该出现");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

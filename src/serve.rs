@@ -170,13 +170,13 @@ async fn handle_sniff(State(state): State<AppState>, Json(req): Json<SniffReq>) 
         // （GUI 里设一次，serve 和命令行都跟着用）；文件名按视频标题定，下完回写任务行
         let res = if is_yt {
             let attempts = crate::yt::cookie_attempts(&crate::yt::load_settings());
-            crate::yt::download_yt(&url, &Some(downloads_dir()), 8, &None, 1080, attempts, Some(cb.clone())).await
+            crate::yt::download_yt(&url, &Some(downloads_dir()), 8, &None, 1080, attempts, Some(cb.clone()), None).await
         } else if is_stream {
-            stream::download_stream(&url, &out, threads, None, None, cb)
+            stream::download_stream(&url, &out, threads, None, None, cb, None)
                 .await
                 .map(|_| out.clone())
         } else {
-            engine::download(&url, &out, threads, cb, None, auth.as_deref()).await
+            engine::download(&url, &out, threads, cb, None, auth.as_deref(), None).await
         };
         match res {
             Ok(p) => {

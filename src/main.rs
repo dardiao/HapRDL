@@ -189,7 +189,7 @@ async fn run_download(url: &str, out: &PathBuf, threads: usize, limit: &Option<S
     let (pb, cb) = progress::new_progress_bar();
     let start = Instant::now();
 
-    let res = engine::download(url, out, threads, cb, lim, auth.as_deref()).await;
+    let res = engine::download(url, out, threads, cb, lim, auth.as_deref(), None).await;
     if let Some(h) = refill {
         h.abort();
     }
@@ -232,7 +232,7 @@ async fn run_stream(url: &str, out: &PathBuf, threads: usize, limit: &Option<Str
     let (lim, refill) = make_limiter(limit)?;
     let (pb, cb) = progress::new_stream_bar();
     let start = Instant::now();
-    let res = stream::download_stream(url, out, threads, quality, lim, cb).await;
+    let res = stream::download_stream(url, out, threads, quality, lim, cb, None).await;
     if let Some(h) = refill {
         h.abort();
     }
@@ -528,7 +528,7 @@ async fn main() -> Result<()> {
                 (None, Some(b)) => vec![Some(yt::CookieSpec::Browser(b)), None],
                 (None, None) => yt::cookie_attempts(&yt::load_settings()),
             };
-            match yt::download_yt(&url, &output, threads, &limit, quality, attempts, None).await {
+            match yt::download_yt(&url, &output, threads, &limit, quality, attempts, None, None).await {
                 Ok(p) => {
                     println!("完成：{}", p.display());
                     Ok(())

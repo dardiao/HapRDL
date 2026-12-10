@@ -19,8 +19,12 @@ use cbc::Decryptor;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+// 取消标志复用 engine 的：GUI 点了暂停/取消时置位，分片循环里查，立刻停；
+// 流媒体没有断点续传，停了就是放弃这次进度，继续 = 从头重下，临时分片目录会清掉。
+type CancelFlag = Option<Arc<AtomicBool>>;
 
 type Aes128Cbc = Decryptor<Aes128>;
 
@@ -162,6 +166,7 @@ async fn download_hls(
     quality: Option<u32>,
     limiter: &Option<Arc<RateLimiter>>,
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: CancelFlag,
 ) -> Result<PathBuf> {
     let mut playlist_url = url.to_string();
     let mut text = fetch_text(client, &playlist_url).await?;
@@ -246,7 +251,7 @@ async fn download_hls(
         return Err(anyhow!("播放列表里没有分片（可能是直播流，只支持 VOD）"));
     }
     println!("HLS 分片：{} 个", segments.len());
-    download_segments(client, &segments, out, threads, limiter, progress_cb, true).await
+    download_segments(client, &segments, out, threads, limiter, progress_cb, true, cancel).await
 }
 
 async fn download_segments(
@@ -257,6 +262,7 @@ async fn download_segments(
     limiter: &Option<Arc<RateLimiter>>,
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
     is_ts: bool,
+    cancel: CancelFlag,
 ) -> Result<PathBuf> {
     // 临时分片放输出文件旁边，不放 /tmp：/tmp 经常是小 tmpfs，大视频会写满
     let tmp = tmp_dir_for(out);
@@ -278,6 +284,10 @@ async fn download_segments(
     let sem = Arc::new(tokio::sync::Semaphore::new(threads.clamp(1, 32)));
     let mut handles = Vec::new();
     for (i, seg) in segments.iter().enumerate() {
+        // 点了暂停/取消就不再起新分片；在途的几个分片下完就停
+        if crate::engine::is_cancelled(&cancel) {
+            break;
+        }
         let c = client.clone();
         let seg = seg.clone();
         let key = seg.key_uri.as_ref().and_then(|u| keys.get(u).cloned());
@@ -310,6 +320,11 @@ async fn download_segments(
     }
     for h in handles {
         h.await??;
+    }
+    // 在途分片下完了，合并之前再查一次：点了停就不合并，临时目录清掉
+    if crate::engine::is_cancelled(&cancel) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(crate::engine::stopped_err());
     }
     // 合并
     if ffmpeg_available() {
@@ -382,6 +397,7 @@ async fn download_dash(
     quality: Option<u32>,
     limiter: &Option<Arc<RateLimiter>>,
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: CancelFlag,
 ) -> Result<PathBuf> {
     let text = fetch_text(client, url).await?;
     let doc = roxmltree::Document::parse(&text).context("MPD 解析失败")?;
@@ -470,7 +486,12 @@ async fn download_dash(
     // 视频：init + 分片
     let vdir = tmp.join("video");
     std::fs::create_dir_all(&vdir)?;
-    download_dash_track(client, &mpd_base, &vrep, &vmedia, &vinit, vdur, vts, vstart, num_segs, &vdir, threads, limiter, progress_cb.clone()).await?;
+    if let Err(e) = download_dash_track(client, &mpd_base, &vrep, &vmedia, &vinit, vdur, vts, vstart, num_segs, &vdir, threads, limiter, progress_cb.clone(), cancel.clone()).await {
+        if crate::engine::is_cancelled(&cancel) {
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+        return Err(e);
+    }
     // 音频（有就下，没有就只留视频）
     let mut audio_file: Option<PathBuf> = None;
     if let Some((arep, amedia, ainit, adur, ats, astart)) = audio {
@@ -479,9 +500,19 @@ async fn download_dash(
         std::fs::create_dir_all(&adir)?;
         let anum = if duration_s > 0.0 { ((duration_s * ats as f64) / adur as f64).ceil() as u64 } else { 0 };
         if anum > 0 && anum <= 10000 {
-            download_dash_track(client, &mpd_base, &arep, &amedia, &ainit, adur, ats, astart, anum, &adir, threads, limiter, progress_cb.clone()).await?;
+            if let Err(e) = download_dash_track(client, &mpd_base, &arep, &amedia, &ainit, adur, ats, astart, anum, &adir, threads, limiter, progress_cb.clone(), cancel.clone()).await {
+                if crate::engine::is_cancelled(&cancel) {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                }
+                return Err(e);
+            }
             audio_file = Some(adir.join("track.mp4"));
         }
+    }
+    // 合并之前再查一次：点了停就不合并，临时目录清掉
+    if crate::engine::is_cancelled(&cancel) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(crate::engine::stopped_err());
     }
     // 合并：必须有 ffmpeg（fMP4 不能二进制拼接）
     if !ffmpeg_available() {
@@ -541,6 +572,7 @@ async fn download_dash_track(
     threads: usize,
     limiter: &Option<Arc<RateLimiter>>,
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: CancelFlag,
 ) -> Result<()> {
     let fill = |tpl: &str, n: u64| {
         tpl.replace("$RepresentationID$", &rep.id)
@@ -555,6 +587,10 @@ async fn download_dash_track(
     let sem = Arc::new(tokio::sync::Semaphore::new(threads.clamp(1, 32)));
     let mut handles = Vec::new();
     for i in 0..num_segs {
+        // 点了暂停/取消就不再起新分片；在途的几个分片下完就停
+        if crate::engine::is_cancelled(&cancel) {
+            break;
+        }
         let n = start + i;
         let seg_url = resolve(base, &fill(media_tpl, n));
         let c = client.clone();
@@ -575,6 +611,10 @@ async fn download_dash_track(
     for h in handles {
         h.await??;
     }
+    // 在途分片下完了，拼 track 之前再查一次：点了停就不拼
+    if crate::engine::is_cancelled(&cancel) {
+        return Err(crate::engine::stopped_err());
+    }
     // init + 分片拼成一个 track 文件（fMP4：init 在前，分片按序拼）
     let mut f = std::fs::File::create(dir.join("track.mp4"))?;
     use std::io::Write;
@@ -593,15 +633,16 @@ pub async fn download_stream(
     quality: Option<u32>,
     limiter: Option<Arc<RateLimiter>>,
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: CancelFlag,
 ) -> Result<PathBuf> {
     let client = Client::builder()
-        .user_agent("rust-downloader/0.7.1")
+        .user_agent("rust-downloader/0.7.2")
         .build()?;
     let base = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if base.ends_with(".m3u8") {
-        download_hls(&client, url, out, threads, quality, &limiter, progress_cb).await
+        download_hls(&client, url, out, threads, quality, &limiter, progress_cb, cancel).await
     } else if base.ends_with(".mpd") {
-        download_dash(&client, url, out, threads, quality, &limiter, progress_cb).await
+        download_dash(&client, url, out, threads, quality, &limiter, progress_cb, cancel).await
     } else {
         Err(anyhow!("不是 .m3u8 或 .mpd 链接"))
     }

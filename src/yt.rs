@@ -379,7 +379,7 @@ fn pick_split_tracks(formats: &[YtFormat], quality: u32) -> (Option<String>, Opt
 
 /// 下纯音频 m3u8，ffmpeg 合到视频文件里（-c copy，不重编码）。
 /// 合失败、音频下失败、没装 ffmpeg 都只警告，不让整个下载失败——视频文件本身还在。
-async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: usize, limit: &Option<String>) {
+async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: usize, limit: &Option<String>, cancel: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
     println!("这个 m3u8 只有画面，正在下音频再合并…");
     if !crate::stream::ffmpeg_available() {
         println!("没装 ffmpeg，合不了音视频：视频文件已在 {}（只有画面）", out_file.display());
@@ -394,7 +394,7 @@ async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: 
     let noop: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
     let res = (|| async {
         let (lim, refill) = crate::limiter::make_limiter(limit)?;
-        let r = crate::stream::download_stream(audio_url, &audio_tmp, threads, None, lim.clone(), noop).await;
+        let r = crate::stream::download_stream(audio_url, &audio_tmp, threads, None, lim.clone(), noop, cancel.clone()).await;
         if let Some(h) = refill {
             h.abort();
         }
@@ -518,6 +518,27 @@ async fn fetch_yt_json(
 /// progress：有就把下载进度回写给调用方（GUI 的任务行就靠它刷进度条）；
 /// 不填就用空回调，命令行照常用 indicatif 的进度条。
 /// 注意：只有 m3u8 / 直链这两档有进度，yt-dlp 原生下载合并那档没有。
+/// 等 yt-dlp 子进程结束，期间每 200ms 查一次取消标志；点了暂停/取消就杀掉子进程。
+/// （tokio::select! 拿不到 child 的可变借用，所以用 try_wait 轮询。）
+async fn wait_child(
+    child: &mut tokio::process::Child,
+    cancel: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<std::process::ExitStatus> {
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(status),
+            None => {
+                if crate::engine::is_cancelled(cancel) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(crate::engine::stopped_err());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
 pub async fn download_yt(
     page_url: &str,
     output: &Option<PathBuf>,
@@ -526,6 +547,7 @@ pub async fn download_yt(
     quality: u32,
     attempts: Vec<CookieAttempt>,
     progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<PathBuf> {
     check_ytdlp()?;
     println!("解析：{}", page_url);
@@ -568,7 +590,7 @@ pub async fn download_yt(
             }
         };
         let cap = if quality == 0 { None } else { Some(quality) };
-        let res = crate::stream::download_stream(&url, &out_file, threads, cap, lim.clone(), cb).await;
+        let res = crate::stream::download_stream(&url, &out_file, threads, cap, lim.clone(), cb, cancel.clone()).await;
         if let Some(pb) = pb {
             if res.is_ok() { pb.finish_with_message("完成"); } else { pb.abandon_with_message("失败"); }
         }
@@ -580,7 +602,7 @@ pub async fn download_yt(
                 // 纯视频 + 有音频 m3u8：下音频并合并；合失败不报错，留视频文件并明说
                 if video_only {
                     match audio_url {
-                        Some(au) => merge_m3u8_audio(&au, &out_file, threads, limit).await,
+                        Some(au) => merge_m3u8_audio(&au, &out_file, threads, limit, &cancel).await,
                         None => println!("这个视频的 m3u8 没找到音频轨，下到的是只有画面的文件"),
                     }
                 }
@@ -622,7 +644,7 @@ pub async fn download_yt(
             }
         };
         let auth = if crate::hf::is_hf_url(&url) { crate::hf::token() } else { None };
-        let res = crate::engine::download(&url, &out_file, threads, cb, lim.clone(), auth.as_deref()).await;
+        let res = crate::engine::download(&url, &out_file, threads, cb, lim.clone(), auth.as_deref(), cancel.clone()).await;
         if let Some(pb) = pb {
             if res.is_ok() { pb.finish_with_message("完成"); } else { pb.abandon_with_message("失败"); }
         }
@@ -658,13 +680,15 @@ pub async fn download_yt(
         dl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", c)]);
     }
     dl_cmd.args(cookie_args(&cookies));
-    let status = dl_cmd
+    // yt-dlp 自己下并合并：起子进程后轮询取消标志，点了停就杀掉它；
+    // 它留下的 .part 文件还在，下次重试会从断点续传。
+    let mut child = dl_cmd
         .args(["-f", &format_sel, "--merge-output-format", "mp4", "-o"])
         .arg(&out_file)
         .arg(page_url)
-        .status()
-        .await
+        .spawn()
         .context("调 yt-dlp 下载失败")?;
+    let status = wait_child(&mut child, &cancel).await?;
     if status.success() {
         Ok(out_file)
     } else {
@@ -675,7 +699,7 @@ pub async fn download_yt(
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_attempts, error_needs_retry, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, CookieSpec, AppSettings, YtFormat};
+    use super::{cookie_attempts, error_needs_retry, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, CookieSpec, AppSettings, YtFormat};
 
     #[test]
     fn auto_attempts_start_with_no_cookies_then_browsers() {
@@ -708,6 +732,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cookie_attempts(&s), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn wait_child_kills_on_cancel() {
+        // 子进程睡 30 秒：300ms 后置取消标志，wait_child 应该很快返回 Err，而不是等 30 秒
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            c2.store(true, Ordering::Relaxed);
+        });
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let r = wait_child(&mut child, &Some(cancel)).await;
+        assert!(r.is_err(), "取消后 wait_child 应该返回 Err");
+        assert!(start.elapsed().as_secs() < 5, "应该很快停下，而不是等 30 秒，实际 {:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn wait_child_ok_when_child_finishes() {
+        let mut child = tokio::process::Command::new("true").spawn().unwrap();
+        let r = wait_child(&mut child, &None).await;
+        assert!(r.is_ok() && r.unwrap().success());
     }
 
     #[test]
