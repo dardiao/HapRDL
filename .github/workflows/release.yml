@@ -17,7 +17,10 @@ jobs:
     name: Build HapRDL for macOS (Apple Silicon)
     # macos-14 已被 GitHub 下掉（“The configuration 'macos-14-arm64-us-default' is not supported”），
     # 用 macos-latest（Apple Silicon 镜像，和 windows-latest 一样的路子）
-    runs-on: macos-latest
+    # 2026-12-10/11：macos-latest 的 arm64 机器池子挤爆了，v0.7.7 两次都 15 分钟抢不到机器
+    # （一次根本没分到，一次分到了又取消），改用 macos-15（另一个池子，机器多一些）。
+    # 只是换个编译用的系统版本，编出来的程序一样跑；以后池子不挤了可以换回来。
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
