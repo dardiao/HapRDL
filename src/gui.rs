@@ -50,8 +50,8 @@ struct ServeTaskJson {
 
 /// 扩展安装可选的浏览器（GUI 下拉框和 Cookie 下拉框共用顺序）
 const EXT_BROWSERS: [&str; 4] = ["Chrome", "Edge", "Chromium", "Firefox"];
-/// Cookie 下拉框：0=不用，1..=4 对应 EXT_BROWSERS
-const COOKIE_BROWSERS: [&str; 5] = ["不用", "Chrome", "Edge", "Chromium", "Firefox"];
+/// Cookie 下拉框：0=不用，1..=4 对应 EXT_BROWSERS，5=选导出的 cookies.txt 文件
+const COOKIE_BROWSERS: [&str; 6] = ["不用", "Chrome", "Edge", "Chromium", "Firefox", "cookies.txt 文件…"];
 
 pub struct DownloaderApp {
     url_input: String,
@@ -59,7 +59,9 @@ pub struct DownloaderApp {
     threads: usize,
     limit_input: String,
     yt_page: bool, // 勾上 = 视频页面，走 yt-dlp 解析（rdl yt），不勾 = 直链/流媒体
-    cookie_browser: usize, // yt 模式用的登录 Cookie：0=不用，1=Chrome，2=Edge，3=Chromium，4=Firefox
+    cookie_browser: usize, // yt 模式用的登录 Cookie：0=不用，1=Chrome，2=Edge，3=Chromium，4=Firefox，5=cookies.txt 文件
+    cookie_file: Option<PathBuf>, // 选了 cookies.txt 时导出的文件路径
+    last_cookie_choice: usize,    // 上一帧的 Cookie 选择，用来发现“刚切到 cookies.txt”并弹文件框
     ext_browser: usize,    // 装扩展时选的浏览器：下标对应 EXT_BROWSERS
     tasks: Arc<Mutex<Vec<GuiTask>>>,
     log: Arc<Mutex<Vec<String>>>,
@@ -141,6 +143,8 @@ impl DownloaderApp {
             limit_input: String::new(),
             yt_page: false,
             cookie_browser: 0,
+            cookie_file: None,
+            last_cookie_choice: 0,
             ext_browser: 0,
             tasks,
             log: Arc::new(Mutex::new(vec!["就绪：填链接，点开始下载。".to_string()])),
@@ -267,12 +271,16 @@ impl DownloaderApp {
         let yt_page = self.yt_page;
         // 登录 Cookie：只在视频页面模式下用；浏览器要先登录 YouTube。
         // 注意：浏览器里登录了不等于 yt-dlp 能用——必须显式传 Cookie 才行。
-        let cookies: Option<String> = if yt_page && self.cookie_browser > 0 {
-            Some(COOKIE_BROWSERS[self.cookie_browser].to_lowercase())
+        let cookies: Option<yt::CookieSpec> = if yt_page {
+            match self.cookie_browser {
+                0 => None,
+                5 => self.cookie_file.clone().map(yt::CookieSpec::File),
+                i => Some(yt::CookieSpec::Browser(COOKIE_BROWSERS[i].to_lowercase())),
+            }
         } else {
             None
         };
-        if let Some(b) = &cookies {
+        if let Some(yt::CookieSpec::Browser(b)) = &cookies {
             if b != "firefox" {
                 self.log("提示：Chrome/Edge/Chromium 的 Cookie 要过系统钥匙串，可能会弹一次授权框，点“允许”。".to_string());
             }
@@ -557,15 +565,43 @@ impl eframe::App for DownloaderApp {
                 ui.checkbox(&mut self.yt_page, "视频页面（yt-dlp 解析）");
                 // 登录 Cookie：只有勾了视频页面才有用；浏览器要先登录 YouTube
                 ui.label("Cookie：");
+                // 选了 cookies.txt 文件时，下拉框显示已选的文件名
+                let cookie_label = if self.cookie_browser == 5 {
+                    self.cookie_file
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "cookies.txt 文件…".to_string())
+                } else {
+                    COOKIE_BROWSERS[self.cookie_browser].to_string()
+                };
                 ui.add_enabled_ui(self.yt_page, |ui| {
                     egui::ComboBox::from_id_salt("cookie_browser")
-                        .selected_text(COOKIE_BROWSERS[self.cookie_browser])
+                        .selected_text(cookie_label)
                         .show_ui(ui, |ui| {
                             for (i, b) in COOKIE_BROWSERS.iter().enumerate() {
                                 ui.selectable_value(&mut self.cookie_browser, i, *b);
                             }
                         });
                 });
+                // 刚切到“cookies.txt 文件…”：弹文件框让用户选导出的文件；
+                // 取消就退回“不用”，选了就记下路径
+                if self.cookie_browser == 5 && self.last_cookie_choice != 5 {
+                    match rfd::FileDialog::new().add_filter("cookies.txt", &["txt"]).pick_file() {
+                        Some(p) => {
+                            let name = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.log(format!("已选 cookies.txt：{}（从登录了 YouTube 的浏览器导出）", name));
+                            self.cookie_file = Some(p);
+                        }
+                        None => {
+                            self.cookie_browser = 0;
+                        }
+                    }
+                }
+                self.last_cookie_choice = self.cookie_browser;
                 if ui.button("开始下载").clicked() {
                     self.start_download();
                 }

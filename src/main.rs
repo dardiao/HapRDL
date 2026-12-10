@@ -146,6 +146,9 @@ enum Command {
         /// 用指定浏览器的登录 Cookie 解析：firefox / chromium / edge / chrome（浏览器要先登录 YouTube）
         #[arg(long, value_name = "BROWSER")]
         cookies_from_browser: Option<String>,
+        /// 用导出的 cookies.txt 文件解析（从登录了 YouTube 的浏览器里导出；和 --cookies-from-browser 同时给时用这个）
+        #[arg(long, value_name = "FILE")]
+        cookies: Option<PathBuf>,
     },
     /// 下载流媒体：HLS (.m3u8) 或 DASH (.mpd)，并发拉分片后合并成 MP4
     Stream {
@@ -512,8 +515,17 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Serve { port }) => serve::run_serve(port).await,
-        Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser }) => {
-            match yt::download_yt(&url, &output, threads, &limit, quality, cookies_from_browser, None).await {
+        Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser, cookies }) => {
+            let cookie_spec = match (cookies, cookies_from_browser) {
+                (Some(f), Some(_)) => {
+                    println!("同时给了浏览器 Cookie 和 cookies.txt，用 cookies.txt");
+                    Some(yt::CookieSpec::File(f))
+                }
+                (Some(f), None) => Some(yt::CookieSpec::File(f)),
+                (None, Some(b)) => Some(yt::CookieSpec::Browser(b)),
+                (None, None) => None,
+            };
+            match yt::download_yt(&url, &output, threads, &limit, quality, cookie_spec, None).await {
                 Ok(p) => {
                     println!("完成：{}", p.display());
                     Ok(())

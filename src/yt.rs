@@ -264,48 +264,81 @@ async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: 
     }
 }
 
-/// yt-dlp 解析页面：先用默认客户端；YouTube 弹“Sign in to confirm you're not a bot”
-/// 时换安卓客户端再试（安卓客户端常能绕过，但 SABR 实验可能只剩低清晰度）。
-/// cookies：Some("firefox") 这类 = 用那个浏览器的登录 Cookie 解析（浏览器要先登录 YouTube）；
-/// 注意：浏览器里登录了不等于 yt-dlp 能用——yt-dlp 是独立进程，读不到浏览器的登录状态，
-/// 必须显式传 Cookie 才行。
-/// 返回（JSON 文本，用的客户端：None=默认，Some("android")=安卓）。
-/// 注意：后面原生下载那档也要带同一个客户端参数和 Cookie，不然又会撞上验证。
-async fn fetch_yt_json(page_url: &str, cookies: Option<&str>) -> Result<(Vec<u8>, Option<&'static str>)> {
-    let mut base: Vec<String> = vec!["-J".to_string(), "--no-playlist".to_string(), "--no-warnings".to_string()];
-    if let Some(b) = cookies {
-        base.push("--cookies-from-browser".to_string());
-        base.push(b.to_string());
+/// Cookie 的两种给法：浏览器名（--cookies-from-browser）或导出的 cookies.txt 文件（--cookies）。
+/// 文件那档最稳：从登录了 YouTube 的浏览器里用“Get cookies.txt LOCALLY”这类扩展导出，
+/// 不挑浏览器、不走钥匙串、不依赖浏览器有没有把 Cookie 存到磁盘上。
+#[derive(Clone, Debug)]
+pub enum CookieSpec {
+    Browser(String),
+    File(PathBuf),
+}
+
+fn cookie_args(spec: &Option<CookieSpec>) -> Vec<String> {
+    match spec {
+        Some(CookieSpec::Browser(b)) => vec!["--cookies-from-browser".to_string(), b.clone()],
+        Some(CookieSpec::File(p)) => vec!["--cookies".to_string(), p.to_string_lossy().to_string()],
+        None => vec![],
     }
-    base.push(page_url.to_string());
-    let out = tokio::process::Command::new("yt-dlp")
-        .args(&base)
+}
+
+async fn ytdlp_json(args: &[String]) -> Result<std::process::Output> {
+    tokio::process::Command::new("yt-dlp")
+        .args(args)
         .output()
         .await
-        .context("调 yt-dlp 失败")?;
+        .context("调 yt-dlp 失败")
+}
+
+/// yt-dlp 解析页面：先用默认客户端；YouTube 弹“Sign in to confirm you're not a bot”
+/// 时换安卓客户端再试（安卓客户端常能绕过，但 SABR 实验可能只剩低清晰度）。
+/// 注意：浏览器里登录了不等于 yt-dlp 能用——yt-dlp 是独立进程，读不到浏览器的登录状态，
+/// 必须显式传 Cookie 才行。
+/// cookies 是 &mut：选的浏览器根本没有 Cookie 库（比如 Edge 没存过 Cookie 文件，
+/// yt-dlp 报 could not find ... cookies database）时，不会直接死掉——去掉 Cookie 再试一次，
+/// 没登录也可能靠安卓客户端绕过去；回退后调用方拿到的就是更新后的值，
+/// 后面原生下载那档也要带同一个 Cookie（或不带），不然又会撞上验证。
+/// 返回（JSON 文本，用的客户端：None=默认，Some("android")=安卓）。
+async fn fetch_yt_json(page_url: &str, cookies: &mut Option<CookieSpec>) -> Result<(Vec<u8>, Option<&'static str>)> {
+    let core: Vec<String> = vec!["-J".to_string(), "--no-playlist".to_string(), "--no-warnings".to_string()];
+    let mut attempt: Vec<String> = core.clone();
+    attempt.extend(cookie_args(cookies));
+    attempt.push(page_url.to_string());
+    let out = ytdlp_json(&attempt).await?;
     if out.status.success() {
         return Ok((out.stdout, None));
     }
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let mut err = String::from_utf8_lossy(&out.stderr).into_owned();
+    // Cookie 库找不到：去掉 Cookie 再试一次，不要因为这个直接失败
+    if cookies.is_some() && err.contains("could not find") && err.contains("cookies") {
+        println!("找不到这个浏览器的 Cookie 库（可能没在这个浏览器登录过 YouTube），改用无 Cookie 方式继续…");
+        *cookies = None;
+        let mut plain: Vec<String> = core.clone();
+        plain.push(page_url.to_string());
+        let out_b = ytdlp_json(&plain).await?;
+        if out_b.status.success() {
+            return Ok((out_b.stdout, None));
+        }
+        err = String::from_utf8_lossy(&out_b.stderr).into_owned();
+    }
     if !err.contains("not a bot") {
         return Err(anyhow!("yt-dlp 解析失败：{}", err.trim()));
     }
     println!("YouTube 要求验证登录，换安卓客户端再试（清晰度可能低一些）…");
     let mut retry: Vec<String> = vec!["--extractor-args".to_string(), "youtube:player_client=android".to_string()];
-    retry.extend(base.iter().cloned());
-    let out2 = tokio::process::Command::new("yt-dlp")
-        .args(&retry)
-        .output()
-        .await
-        .context("调 yt-dlp 失败")?;
+    retry.extend(core.iter().cloned());
+    retry.extend(cookie_args(cookies));
+    retry.push(page_url.to_string());
+    let out2 = ytdlp_json(&retry).await?;
     if out2.status.success() {
         return Ok((out2.stdout, Some("android")));
     }
     let err2 = String::from_utf8_lossy(&out2.stderr).into_owned();
-    Err(anyhow!(
-        "yt-dlp 解析失败：{}（这个视频 YouTube 要求登录验证，安卓客户端也没绕过；可以浏览器登录 YouTube 后用 Cookie 再试，或换个网络再试）",
-        err2.trim()
-    ))
+    let hint = if cookies.is_some() {
+        "（这个视频 YouTube 要求登录验证，安卓客户端也没绕过；可以换个浏览器，或从登录了 YouTube 的浏览器导出 cookies.txt 再试）"
+    } else {
+        "（这个视频 YouTube 要求登录验证，安卓客户端也没绕过；可以从登录了 YouTube 的浏览器导出 cookies.txt 再试，或换个网络再试）"
+    };
+    Err(anyhow!("yt-dlp 解析失败：{}{}", err2.trim(), hint))
 }
 
 /// progress：有就把下载进度回写给调用方（GUI 的任务行就靠它刷进度条）；
@@ -317,7 +350,7 @@ pub async fn download_yt(
     threads: usize,
     limit: &Option<String>,
     quality: u32,
-    cookies: Option<String>,
+    cookies: Option<CookieSpec>,
     progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
 ) -> Result<PathBuf> {
     check_ytdlp()?;
@@ -327,10 +360,15 @@ pub async fn download_yt(
     } else {
         println!("清晰度上限：{}p（短边；--quality 可改，0 为不设限）", quality);
     }
-    if let Some(b) = &cookies {
-        println!("用 {} 的登录 Cookie 解析（浏览器要先登录 YouTube）", b);
+    match &cookies {
+        Some(CookieSpec::Browser(b)) => {
+            println!("用 {} 的登录 Cookie 解析（浏览器要先登录 YouTube）", b)
+        }
+        Some(CookieSpec::File(p)) => println!("用 cookies.txt 解析：{}", p.display()),
+        None => {}
     }
-    let (json, client) = fetch_yt_json(page_url, cookies.as_deref()).await?;
+    let mut cookies = cookies;
+    let (json, client) = fetch_yt_json(page_url, &mut cookies).await?;
     let info: YtInfo = serde_json::from_slice(&json).context("yt-dlp 返回的 JSON 解析失败")?;
     let title = sanitize_filename(info.title.as_deref().unwrap_or("video"));
     let formats = info.formats.unwrap_or_default();
@@ -447,14 +485,13 @@ pub async fn download_yt(
             )
         },
     };
-    // 解析时换了客户端 / 用了 Cookie，这里也要带同一个，不然原生下载又会撞上验证
+    // 解析时换了客户端 / 用了 Cookie，这里也要带同一个（Cookie 回退后按回退后的值），
+    // 不然原生下载又会撞上验证
     let mut dl_cmd = tokio::process::Command::new("yt-dlp");
     if let Some(c) = client {
         dl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", c)]);
     }
-    if let Some(b) = &cookies {
-        dl_cmd.args(["--cookies-from-browser", b]);
-    }
+    dl_cmd.args(cookie_args(&cookies));
     let status = dl_cmd
         .args(["-f", &format_sel, "--merge-output-format", "mp4", "-o"])
         .arg(&out_file)
