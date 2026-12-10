@@ -40,7 +40,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: HapRDL-macos-aarch64
-          path: "HapRDL-${{ github.ref_name }}-macos-aarch64.zip"
+          path: "HapRDL-*-macos-aarch64.zip"
 
   build-windows:
     name: Build HapRDL for Windows (x64)
@@ -74,7 +74,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: HapRDL-windows-x86_64
-          path: "HapRDL-${{ github.ref_name }}-windows-x86_64.zip"
+          path: "HapRDL-*-windows-x86_64.zip"
 
   release:
     name: Create GitHub Release
