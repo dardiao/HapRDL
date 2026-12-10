@@ -30,13 +30,19 @@ jobs:
 
       - name: Package
         run: |
-          mkdir -p "HapRDL-${GITHUB_REF_NAME#v}"
-          cp target/release/haprdl "HapRDL-${GITHUB_REF_NAME#v}/haprdl"
-          cp -R extension "HapRDL-${GITHUB_REF_NAME#v}/extension"
-          cp assets/icon.png "HapRDL-${GITHUB_REF_NAME#v}/icon.png"
-          cp README.md "HapRDL-${GITHUB_REF_NAME#v}/README.md"
-          cp run-serve.command "HapRDL-${GITHUB_REF_NAME#v}/run-serve.command"
-          ditto -c -k --sequesterRsrc --keepParent "HapRDL-${GITHUB_REF_NAME#v}" "HapRDL-${GITHUB_REF_NAME#v}-macos-aarch64.zip"
+          VER="${GITHUB_REF_NAME#v}"
+          # 组装真正的 macOS 应用包 HapRDL.app（双击打开，不弹终端；图标用 .icns）
+          mkdir -p "HapRDL.app/Contents/MacOS" "HapRDL.app/Contents/Resources"
+          cp target/release/haprdl "HapRDL.app/Contents/MacOS/haprdl"
+          cp assets/HapRDL.icns "HapRDL.app/Contents/Resources/HapRDL.icns"
+          sed "s/__VERSION__/$VER/g" assets/Info.plist > "HapRDL.app/Contents/Info.plist"
+          chmod +x "HapRDL.app/Contents/MacOS/haprdl"
+          mkdir -p "HapRDL-$VER"
+          cp -R "HapRDL.app" "HapRDL-$VER/HapRDL.app"
+          cp -R extension "HapRDL-$VER/extension"
+          cp README.md "HapRDL-$VER/README.md"
+          cp run-serve.command "HapRDL-$VER/run-serve.command"
+          ditto -c -k --sequesterRsrc --keepParent "HapRDL-$VER" "HapRDL-$VER-macos-aarch64.zip"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

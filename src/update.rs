@@ -398,9 +398,34 @@ pub fn verify_new_binary(bin: &Path, expected_version: &str) -> Result<()> {
     Ok(())
 }
 
+/// 可执行文件在 macOS .app 包里时，返回包所在的安装根目录
+///（也就是放 HapRDL.app 的那个文件夹，比如 /Applications 或 ~/Desktop/HapRDL-0.7.5）。
+/// 比如 /Applications/HapRDL.app/Contents/MacOS/haprdl → /Applications；
+/// 不在 .app 里返回 None。
+pub fn app_bundle_root(exe: &Path) -> Option<PathBuf> {
+    let comps: Vec<std::path::Component> = exe.components().collect();
+    for (i, c) in comps.iter().enumerate() {
+        let name = c.as_os_str().to_string_lossy();
+        if name.ends_with(".app")
+            && comps.get(i + 1).map(|x| x.as_os_str()) == Some(std::ffi::OsStr::new("Contents"))
+            && comps.get(i + 2).map(|x| x.as_os_str()) == Some(std::ffi::OsStr::new("MacOS"))
+        {
+            let mut root = PathBuf::new();
+            for c in &comps[..i] {
+                root.push(c.as_os_str());
+            }
+            return Some(root);
+        }
+    }
+    None
+}
+
 /// 当前可执行文件所在的安装根目录：正常是 <根>/target/release/haprdl，根就是往上三级；
-/// 布局不对时退回可执行文件所在目录。
+/// 在 .app 包里时根是放 HapRDL.app 的文件夹；布局不对时退回可执行文件所在目录。
 pub fn install_root(exe: &Path) -> PathBuf {
+    if let Some(root) = app_bundle_root(exe) {
+        return root;
+    }
     let mut p = exe.to_path_buf();
     // 不管可执行文件现在叫 haprdl 还是老名字 rdl：只要在 <根>/target/release/ 下，就往上三级到根
     if p.parent()
@@ -951,6 +976,22 @@ mod tests {
                 "/Users/gnotihz/Desktop/rust-downloader-0.7.3/target/release/rdl"
             )),
             PathBuf::from("/Users/gnotihz/Desktop/rust-downloader-0.7.3")
+        );
+        // .app 包里：根是放 HapRDL.app 的文件夹，版本号文件夹改名和相对路径都按这个根算
+        assert_eq!(
+            install_root(Path::new(
+                "/Users/gnotihz/Desktop/HapRDL-0.7.5/HapRDL.app/Contents/MacOS/haprdl"
+            )),
+            PathBuf::from("/Users/gnotihz/Desktop/HapRDL-0.7.5")
+        );
+        assert_eq!(
+            install_root(Path::new("/Applications/HapRDL.app/Contents/MacOS/haprdl")),
+            PathBuf::from("/Applications")
+        );
+        // 不是 .app：app_bundle_root 返回 None
+        assert_eq!(
+            app_bundle_root(Path::new("/Users/gnotihz/Desktop/HapRDL-0.7.5/haprdl")),
+            None
         );
     }
 

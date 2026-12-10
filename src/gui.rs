@@ -205,7 +205,18 @@ impl DownloaderApp {
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
-        let auth = yt::load_settings();
+        let mut auth = yt::load_settings();
+        // 从 .app 包里启动时，工作目录是 /（写不进去），保存到又没填过的话默认放 ~/Downloads，
+        // 不然第一次下载会因为写 / 失败；命令行/源码启动保持原来的行为（空 = 当前目录）
+        if auth.out_dir.trim().is_empty()
+            && std::env::current_exe()
+                .map(|e| update::app_bundle_root(&e).is_some())
+                .unwrap_or(false)
+        {
+            if let Ok(home) = std::env::var("HOME") {
+                auth.out_dir = format!("{home}/Downloads");
+            }
+        }
         let mut app = Self {
             url_input: String::new(),
             out_input: auth.out_dir.clone(),

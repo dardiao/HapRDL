@@ -1,6 +1,6 @@
 # HapRDL（图形界面 + 视频嗅探）
 
-HapRDL，当前版本 0.7.4：图形界面 + 浏览器视频嗅探 + yt-dlp 解析（V2.1 的 HF、V2 的流媒体、V1.2 的限速 + 任务队列 + 分类归档都在）。
+HapRDL，当前版本 0.7.5：图形界面 + 浏览器视频嗅探 + yt-dlp 解析（V2.1 的 HF、V2 的流媒体、V1.2 的限速 + 任务队列 + 分类归档都在）。
 
 V3 改动：
 - GUI：`haprdl gui` 打开 egui 下载管理器（填链接、线程、限速、任务列表、进度、日志），直链、流媒体、HF 链接都支持；轮询嗅探服务，扩展抓到的视频出现在同一个列表。中文显示：内嵌了思源黑体 SC 子集（`assets/NotoSansSC-subset.ttf`，7.4MB，生成方法见 `assets/README.md`）——egui 不认系统字体，它用的 ab_glyph 只读 TTF 读不了 .ttc/.otf，不内嵌中文全是方框
@@ -19,6 +19,7 @@ V3 改动：
 - 0.7.2：下载列表按下载软件的样子补齐了（照着 telegram-downloader-app 的下载列表做的）：每行都有实时速度和剩余时间，下完那列显示完成时间（几点几分）+ 平均速度；行里直接点小文件夹图标就能定位到文件（不用再右键点“在访达中显示”，右键菜单只剩复制文件路径）；每行有暂停 / 继续 / 重试 / 取消 / 删除，暂停和重试都断点续传（直链靠 .part/.json，yt-dlp 原生那档靠它自己的 .part；流媒体没有断点续传，继续 = 从头重下，临时分片目录会清掉），取消会删掉部分文件；顶上有“全部暂停 / 全部继续”和汇总（共几个 · 下载中几个 · 已完成几个 · 总速度）；嗅探来的任务只显示定位（serve 在下，GUI 不碰它）。还顺手修了一个老问题：分段下载时进度回调传 total=0 会把已知的总量盖掉，进度条和剩余时间全程出不来，现在只有总量 > 0 才更新
 - 0.7.3：在线更新（照 hapcli 的更新做的，hapcli 是公开仓库 + Releases，haprdl 也是公开仓库，但发版就是往 main 推代码，不单独做 Release）：GUI 启动 4 秒后自动查一次，之后每 6 小时查一次（“更新”行里的“启动时检查更新”能关）；发现新版本弹提示，点“立即更新”就下载 main.zip、解压、`cargo build --release` 编译、验 `--version`、写替换脚本、退出旧版、替换二进制 + extension + assets + 源码、文件夹改名（HapRDL-0.7.2 → HapRDL-0.7.3）、重开 GUI。检查读的是 main 分支的 Cargo.toml 版本号，更新说明是最近 5 条 commit。命令行也能更新：`haprdl update`（`haprdl update --check` 只检查不更新）。注意：这套只在仓库公开时能用（私有仓库匿名读不到，会报 404）；编译要 2–4 分钟，界面会显示 cargo 的进度行；安装目录没写权限时会提前报错，不会悄悄失败
 - 0.7.4：全改名 rdl → HapRDL（命令行改成 `haprdl`，GUI、版本信息、README、扩展都叫 HapRDL，仓库也改名 dardiao/HapRDL；数据目录 ~/.rdl → ~/.haprdl，第一次运行时自动把老设置和任务搬过来，老目录不动；在线更新的地址、替换脚本和文件夹改名都跟着新名字走，老名字 rust-downloader-* 的文件夹也能认出来改成 HapRDL-*）。标题栏和“版本信息”弹窗里直接显示版本号（照 hapcli 设置里的版本信息页：程序名、版本、更新通道、更新状态、数据目录 + 打开、GitHub 链接）。程序图标：白底 H + 下载箭头，深蓝渐变（assets/icon.png；Windows 用 icon.ico；扩展图标也换成它了）。Release：照 hapcli 的做法，推 v* tag 就由 GitHub Actions 编 macOS Apple Silicon 和 Windows x64 两个包，挂到 GitHub Release 上（.github/workflows/release.yml），不用手动在网页上建
+- 0.7.5：macOS 版做成真正的 .app：Release 的 macOS 包里现在是 HapRDL.app（双击直接打开，不弹终端窗口，Dock 里有图标；图标是白 H + 下载箭头，assets/HapRDL.icns，Info.plist 在 assets/Info.plist），文件夹里还有 extension、README.md 和 run-serve.command。第一次打开如果系统提示无法验证开发者，右键点 HapRDL.app → 打开，点一次就行；也可以把 HapRDL.app 拖进“应用程序”文件夹。配套改动：从 .app 启动时“保存到”没填过默认放 ~/Downloads（.app 启动时工作目录是 /，写不进去；命令行启动还是空 = 当前目录）；在线更新也认 .app 的布局了（安装根目录按放 HapRDL.app 的文件夹算，更新时替换包里的二进制，文件夹改名照常）；run-serve.command 现在三种布局都能跑（先找 HapRDL.app，再找同文件夹的 haprdl，最后找源码编译出来的）
 - 0.6.3：下载站的链接本身没文件名时（比如 `/1109824?module=download…`），改用服务器响应头 `Content-Disposition` 里的真名（比如 `xxx.exe`），支持 `filename=` 和中文的 `filename*=UTF-8''…` 两种写法；GUI、命令行直接下载、`haprdl serve` 三条路都用。用户自己填了完整文件路径时不改动，以用户为准
 - 0.6.4：服务器连文件名也不给时，下完按文件头魔数自动补后缀——没后缀的文件才补，认得出才补：MZ→exe、%PDF→pdf、PK→zip、PNG/JPG/GIF/WEBP、ftyp→mp4、gz/7z/rar/tar；已有后缀的不动，认不出的也不动（比如纯文本）。GUI 任务列表和日志、命令行完成行都会显示补完后的名字
 - 嗅探：`haprdl serve` 起本地服务（只绑 127.0.0.1:8472），`extension/` 是 Chrome 扩展：抓 `.m3u8`/`.mpd`/`.mp4` 链接，点下载发给本机服务，文件存 `~/Downloads`
