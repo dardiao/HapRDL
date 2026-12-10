@@ -595,7 +595,7 @@ pub async fn download_stream(
     progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
 ) -> Result<PathBuf> {
     let client = Client::builder()
-        .user_agent("rust-downloader/0.7.0")
+        .user_agent("rust-downloader/0.7.1")
         .build()?;
     let base = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if base.ends_with(".m3u8") {

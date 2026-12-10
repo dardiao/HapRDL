@@ -1,6 +1,6 @@
 # Rust 下载器 — rdl V3（图形界面 + 视频嗅探）
 
-Rust 自研下载器，当前版本 0.7.0：图形界面 + 浏览器视频嗅探 + yt-dlp 解析（V2.1 的 HF、V2 的流媒体、V1.2 的限速 + 任务队列 + 分类归档都在）。
+Rust 自研下载器，当前版本 0.7.1：图形界面 + 浏览器视频嗅探 + yt-dlp 解析（V2.1 的 HF、V2 的流媒体、V1.2 的限速 + 任务队列 + 分类归档都在）。
 
 V3 改动：
 - GUI：`rdl gui` 打开 egui 下载管理器（填链接、线程、限速、任务列表、进度、日志），直链、流媒体、HF 链接都支持；轮询嗅探服务，扩展抓到的视频出现在同一个列表。中文显示：内嵌了思源黑体 SC 子集（`assets/NotoSansSC-subset.ttf`，7.4MB，生成方法见 `assets/README.md`）——egui 不认系统字体，它用的 ab_glyph 只读 TTF 读不了 .ttc/.otf，不内嵌中文全是方框
@@ -15,6 +15,7 @@ V3 改动：
 - 0.6.9：GUI 任务行加了“启动嗅探服务”按钮，点一下就在窗口里把 `rdl serve` 跑起来（127.0.0.1:8472，关窗口即停）；端口已被占用就直接用现成的。加了“浏览器扩展”行：选浏览器 + 点“安装扩展”，自动打开 extension 文件夹和浏览器的扩展页，并把要点的三步写进日志——浏览器不允许程序静默装扩展，所以这一步要点一下鼠标，装好一次就行；Firefox 是临时载入，重启后要重装。还加了 Cookie：命令行 `rdl yt --cookies-from-browser firefox|chromium|edge|chrome`，GUI 视频页面模式下有个 Cookie 下拉框。注意：浏览器里登录了 YouTube 不等于 yt-dlp 能用，yt-dlp 是独立进程，必须显式传 Cookie 才行；Chrome/Edge/Chromium 的 Cookie 要过系统钥匙串，可能会弹一次授权框
 - 0.6.10：Cookie 回退 + cookies.txt 文件。选的浏览器根本没有 Cookie 库（比如 Edge 没存过 Cookie 文件，yt-dlp 报 could not find ... cookies database）时，不再直接失败，而是去掉 Cookie 再试一次，没登录也可能靠安卓客户端绕过去。还加了最稳的一档：从登录了 YouTube 的浏览器里用“Get cookies.txt LOCALLY”这类扩展导出 cookies.txt，命令行 `rdl yt --cookies cookies.txt`，GUI 的 Cookie 下拉框里选“cookies.txt 文件…”再选文件；和 --cookies-from-browser 同时给时用文件。不挑浏览器、不走钥匙串
 - 0.7.0：目标是“打开程序，设置一次，之后只管粘贴链接或打开油管页面”。结合了韬侠（dardiao/taoxia）的解锁设计：解锁策略存在 `~/.rdl/settings.json`（GUI、serve、命令行共用），默认**自动**——先无 Cookie 直连，被拦截时依次试 Safari → Chrome → Edge → Firefox → Chromium → Brave → Arc，错误先分类（站点拦截 / Cookie 没读到这两类才换下一档，视频不存在这类直接报错），链条走完还被拦就换安卓客户端；也可以指定浏览器、不用 Cookie、或用 cookies.txt 文件。yt-dlp 按韬侠的做法找（PATH + /opt/homebrew/bin + /usr/local/bin + ~/.local/bin + ~/bin，GUI 双击启动时 PATH 里常常没有 Homebrew）。嗅探也接上了油管页面：扩展打开 YouTube 视频页（watch/shorts/live）就自动把页面地址发给 serve 走 yt-dlp 解析下载（油管的 videoplayback 链接没有 .mp4 后缀，原来的流嗅探抓不到），popup 里也有“下载当前页面视频”按钮；serve 按链接去重，同一个视频打开多次不重复建任务。GUI 加了“打开就启动嗅探”勾选（也存在设置里），解锁方式、保存位置、线程数、视频页面勾选都跟着设置走
+- 0.7.1：扩展加了页面内下载按钮（content.js）：页面上最大的可见视频右上角出现一个“rdl 下载”小按钮，点一下就发给本机 rdl。YouTube 发页面地址走 yt-dlp 解析（视频的 src 是 blob 链接，下不了）；其它站发视频直链（只有 http(s) 直链才显示，blob 的不显示，那种站靠后台流嗅探）。按钮是 fixed 定位，跟着视频走，YouTube 切视频不刷新页面也能跟上（0.5 秒定时器 + 滚动/尺寸/结构变化都重算位置）。太小的预览视频不显示按钮
 - 0.6.3：下载站的链接本身没文件名时（比如 `/1109824?module=download…`），改用服务器响应头 `Content-Disposition` 里的真名（比如 `xxx.exe`），支持 `filename=` 和中文的 `filename*=UTF-8''…` 两种写法；GUI、命令行直接下载、`rdl serve` 三条路都用。用户自己填了完整文件路径时不改动，以用户为准
 - 0.6.4：服务器连文件名也不给时，下完按文件头魔数自动补后缀——没后缀的文件才补，认得出才补：MZ→exe、%PDF→pdf、PK→zip、PNG/JPG/GIF/WEBP、ftyp→mp4、gz/7z/rar/tar；已有后缀的不动，认不出的也不动（比如纯文本）。GUI 任务列表和日志、命令行完成行都会显示补完后的名字
 - 嗅探：`rdl serve` 起本地服务（只绑 127.0.0.1:8472），`extension/` 是 Chrome 扩展：抓 `.m3u8`/`.mpd`/`.mp4` 链接，点下载发给本机服务，文件存 `~/Downloads`
