@@ -636,7 +636,7 @@ pub async fn download_stream(
     cancel: CancelFlag,
 ) -> Result<PathBuf> {
     let client = Client::builder()
-        .user_agent("rust-downloader/0.7.2")
+        .user_agent("rust-downloader/0.7.3")
         .build()?;
     let base = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if base.ends_with(".m3u8") {

@@ -23,6 +23,7 @@ mod progress;
 mod queue;
 mod serve;
 mod stream;
+mod update;
 mod yt;
 
 use anyhow::{anyhow, Context, Result};
@@ -149,6 +150,12 @@ enum Command {
         /// 用导出的 cookies.txt 文件解析（从登录了 YouTube 的浏览器里导出；和 --cookies-from-browser 同时给时用这个）
         #[arg(long, value_name = "FILE")]
         cookies: Option<PathBuf>,
+    },
+    /// 检查并安装新版本（在线更新：查 main 分支版本 → 下 main.zip → 编译 → 替换 → 重启）
+    Update {
+        /// 只检查不更新
+        #[arg(long)]
+        check: bool,
     },
     /// 下载流媒体：HLS (.m3u8) 或 DASH (.mpd)，并发拉分片后合并成 MP4
     Stream {
@@ -514,6 +521,7 @@ async fn main() -> Result<()> {
             gui::run_gui()?;
             Ok(())
         }
+        Some(Command::Update { check }) => update::run_cli_update(check),
         Some(Command::Serve { port }) => serve::run_serve(port).await,
         Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser, cookies }) => {
             // 命令行给了 Cookie 就只按给的来（浏览器那档失败再回落直连）；

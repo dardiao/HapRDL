@@ -14,6 +14,7 @@ use crate::limiter::make_limiter;
 use crate::progress::{fmt_speed, human_size};
 use crate::queue::filename_from_url;
 use crate::stream;
+use crate::update::{self, UpdateStatus};
 use crate::yt;
 use eframe::egui;
 use serde::Deserialize;
@@ -87,6 +88,7 @@ pub struct DownloaderApp {
     next_id: usize,
     serve_ok: Arc<Mutex<bool>>,
     serve_local: Arc<Mutex<bool>>, // 本窗口已经点了“启动嗅探服务”
+    update_state: update::UpdateCheckState, // 在线更新：启动自动查 + 手动查 + 下载编译替换
 }
 
 impl DownloaderApp {
@@ -219,6 +221,7 @@ impl DownloaderApp {
             next_id: 1,
             serve_ok,
             serve_local: Arc::new(Mutex::new(false)),
+            update_state: update::UpdateCheckState::default(),
         };
         // 上次关的时候开着“打开就启动嗅探”，这次打开就直接跑起来，不用再点
         if app.serve_autostart {
@@ -318,6 +321,114 @@ impl DownloaderApp {
         log.push(line);
         if log.len() > 100 {
             log.remove(0);
+        }
+    }
+
+    /// 在线更新的弹窗 / 进度：有新版本、下载中、编译中、失败时才显示；
+    /// Idle / 已是最新时不占地方（“已是最新”只在刚手动查完时显示一行）。
+    fn show_update_panel(&mut self, ui: &mut egui::Ui) {
+        // 先把要显示的东西克隆出来，免得画的时候借用冲突
+        let status = self.update_state.status.clone();
+        match status {
+            UpdateStatus::Idle => {}
+            UpdateStatus::Checking => {
+                ui.label("正在检查更新…");
+            }
+            UpdateStatus::UpToDate => {
+                ui.label("已是最新版本。");
+            }
+            UpdateStatus::UpdateAvailable { version, notes } => {
+                if self.update_state.dismissed {
+                    return;
+                }
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!(
+                            "发现新版本 {}（当前 {}）",
+                            version,
+                            update::current_version()
+                        )).strong());
+                        if ui.button("立即更新").clicked() {
+                            self.log(format!("开始更新到 {}…", version));
+                            self.update_state.start_download(&version);
+                        }
+                        if ui.button("稍后再说").clicked() {
+                            self.update_state.dismissed = true;
+                            self.update_state.status = UpdateStatus::Idle;
+                        }
+                    });
+                    if !notes.is_empty() {
+                        if self.update_state.show_notes {
+                            ui.label(&notes);
+                            if ui.button("收起更新内容").clicked() {
+                                self.update_state.show_notes = false;
+                            }
+                        } else if ui.button("看更新了什么").clicked() {
+                            self.update_state.show_notes = true;
+                        }
+                    }
+                });
+            }
+            UpdateStatus::Downloading { version, transferred, total, speed_bps } => {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("正在下载新版本 {}…", version));
+                        if ui.button("取消").clicked() {
+                            self.update_state.cancel_download_now();
+                            self.log("已取消更新下载。".to_string());
+                        }
+                    });
+                    if total > 0 {
+                        ui.add(egui::ProgressBar::new(transferred as f32 / total as f32).show_percentage());
+                        ui.label(format!(
+                            "{}/{}  {}",
+                            human_size(transferred),
+                            human_size(total),
+                            fmt_speed(speed_bps)
+                        ));
+                    } else {
+                        ui.label(format!("已下载 {}", human_size(transferred)));
+                    }
+                });
+            }
+            UpdateStatus::Building { version, line } => {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("正在编译新版本 {}（全新编译，一般 2–4 分钟）…", version));
+                        if ui.button("取消").clicked() {
+                            self.update_state.cancel_download_now();
+                            self.log("已取消更新编译。".to_string());
+                        }
+                    });
+                    ui.label(&line);
+                });
+            }
+            UpdateStatus::DownloadFailed { version, message } => {
+                ui.group(|ui| {
+                    ui.label(egui::RichText::new(format!("更新到 {} 失败：{}", version, message)).strong());
+                    ui.horizontal(|ui| {
+                        if ui.button("重试").clicked() {
+                            self.update_state.retry_download();
+                        }
+                        if ui.button("关闭").clicked() {
+                            self.update_state.status = UpdateStatus::Idle;
+                        }
+                    });
+                });
+            }
+            UpdateStatus::ReadyToInstall => {
+                ui.group(|ui| {
+                    ui.label("新版本已就位，正在重启到新版本…");
+                });
+            }
+            UpdateStatus::Error(message) => {
+                ui.group(|ui| {
+                    ui.label(format!("检查更新失败：{}", message));
+                    if ui.button("关闭").clicked() {
+                        self.update_state.status = UpdateStatus::Idle;
+                    }
+                });
+            }
         }
     }
 
@@ -910,6 +1021,23 @@ impl eframe::App for DownloaderApp {
         if downloading {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
+        // 在线更新：轮询后台检查/下载/编译的结果；启动 4 秒后自动查一次，之后每 6 小时查一次
+        self.update_state.poll();
+        self.update_state.maybe_periodic_check(self.auth.auto_check_update);
+        let update_busy = matches!(
+            self.update_state.status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Building { .. } | UpdateStatus::Checking
+        );
+        if update_busy {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        // 新版本已就位、替换脚本已启动：让用户看清提示 1.5 秒再退出，脚本等本进程退出后替换并重开
+        if let Some(at) = self.update_state.ready_at {
+            if at.elapsed() > Duration::from_millis(1500) {
+                std::process::exit(0);
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Rust 下载器 rdl");
             ui.add_space(4.0);
@@ -1083,6 +1211,7 @@ impl eframe::App for DownloaderApp {
                 if ui.button("全部继续").clicked() {
                     self.resume_all();
                 }
+
                 // 汇总：共几个、下着几个、下完几个、总速度
                 let (n, down, done, total_speed) = {
                     let tasks = self.tasks.lock().unwrap();
@@ -1100,6 +1229,19 @@ impl eframe::App for DownloaderApp {
                     fmt_speed(total_speed)
                 ));
             });
+            // 在线更新单独一行（放任务行里会把后面的汇总挤出窗口）
+            ui.horizontal(|ui| {
+                ui.label("更新：");
+                if ui.button("检查更新").clicked() {
+                    self.update_state.check_now(Duration::ZERO);
+                    self.log("正在检查更新…".to_string());
+                }
+                // 勾上：启动 GUI 4 秒后自动查一次，之后每 6 小时查一次（存在设置里）
+                if ui.checkbox(&mut self.auth.auto_check_update, "启动时检查更新").changed() {
+                    self.settings_dirty = true;
+                }
+                ui.label(format!("当前版本 {}", update::current_version()));
+            });
             ui.horizontal(|ui| {
                 ui.label("浏览器扩展：");
                 egui::ComboBox::from_id_salt("ext_browser")
@@ -1114,6 +1256,8 @@ impl eframe::App for DownloaderApp {
                 }
                 ui.label("点一下打开扩展页和文件夹，浏览器不让程序静默装扩展，装好一次就行。");
             });
+            // 在线更新的弹窗 / 进度（有新版本、下载中、编译中、失败时才显示）
+            self.show_update_panel(ui);
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                 let tasks = self.tasks.lock().unwrap().clone();
                 if tasks.is_empty() {

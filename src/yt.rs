@@ -109,6 +109,13 @@ pub struct AppSettings {
     /// 线程数
     #[serde(default = "default_threads")]
     pub threads: usize,
+    /// 启动 GUI 时自动检查更新（默认开；关了也能在任务行点“检查更新”手动查）
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_strategy() -> String {
@@ -133,6 +140,7 @@ impl Default for AppSettings {
             yt_page: false,
             out_dir: String::new(),
             threads: default_threads(),
+            auto_check_update: true,
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "rust-downloader"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2021"
 description = "Rust 自研下载器 V3：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
 license = "MIT"
@@ -13,7 +13,7 @@ path = "src/main.rs"
 tokio = { version = "1", features = ["full"] }
 # native-tls（系统根证书）：走系统证书库，公司代理/自签 CA 也能认；
 # rustls + webpki-roots 只认 Mozilla 根证书，在带 MITM 代理的环境会报 UnknownIssuer。
-reqwest = { version = "0.12", features = ["stream", "gzip", "json"] }
+reqwest = { version = "0.12", features = ["stream", "gzip", "json", "blocking"] }
 clap = { version = "4", features = ["derive"] }
 indicatif = "0.17"
 anyhow = "1"
@@ -32,6 +32,7 @@ axum = "0.8"
 rfd = "0.15"
 # 0.7.2：GUI 里下载完成时间显示本地时钟（完成 14:32），只用 clock，不用 serde 等
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+zip = "0.6"
 aes = "0.8"
 cbc = "0.1"
 # decrypt_padded_vec_mut 需要 cipher 的 block-padding + alloc 特性
