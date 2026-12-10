@@ -13,7 +13,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>__VERSION__</string>
 	<key>CFBundleExecutable</key>
-	<string>haprdl</string>
+	<string>HapRDL</string>
 	<key>CFBundleIconFile</key>
 	<string>HapRDL</string>
 	<key>CFBundlePackageType</key>

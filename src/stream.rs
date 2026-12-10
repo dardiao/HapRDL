@@ -636,7 +636,7 @@ pub async fn download_stream(
     cancel: CancelFlag,
 ) -> Result<PathBuf> {
     let client = Client::builder()
-        .user_agent("HapRDL/0.7.5")
+        .user_agent("HapRDL/0.7.6")
         .build()?;
     let base = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if base.ends_with(".m3u8") {
