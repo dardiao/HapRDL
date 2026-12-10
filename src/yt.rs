@@ -46,16 +46,182 @@ fn short_side(f: &YtFormat) -> u32 {
     }
 }
 
+/// 找 yt-dlp（韬侠的做法）：GUI 程序双击启动时 PATH 里常常没有 Homebrew，
+/// 所以除了 PATH 还要看 /opt/homebrew/bin、/usr/local/bin、~/.local/bin、~/bin。
+/// 找到一次就缓存起来，后面解析和下载都用同一个。
+fn ytdlp_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let mut cands: Vec<PathBuf> = Vec::new();
+        if let Ok(path) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path) {
+                cands.push(dir.join("yt-dlp"));
+            }
+        }
+        cands.push(PathBuf::from("/opt/homebrew/bin/yt-dlp"));
+        cands.push(PathBuf::from("/usr/local/bin/yt-dlp"));
+        cands.push(PathBuf::from("/usr/bin/yt-dlp"));
+        if let Some(home) = std::env::var("HOME").ok().map(PathBuf::from) {
+            cands.push(home.join(".local/bin/yt-dlp"));
+            cands.push(home.join("bin/yt-dlp"));
+        }
+        cands
+            .into_iter()
+            .find(|c| c.is_file())
+            .unwrap_or_else(|| PathBuf::from("yt-dlp"))
+    })
+    .clone()
+}
+
 fn check_ytdlp() -> Result<()> {
-    let out = std::process::Command::new("yt-dlp")
-        .arg("--version")
-        .output();
+    let out = std::process::Command::new(ytdlp_bin()).arg("--version").output();
     match out {
         Ok(o) if o.status.success() => Ok(()),
         _ => Err(anyhow!(
             "没找到 yt-dlp：Mac 上 `brew install yt-dlp`，或 `pip install yt-dlp`，装好再试"
         )),
     }
+}
+
+/// 应用设置（韬侠的 Cookie 策略 + 界面偏好，存在 ~/.rdl/settings.json，
+/// GUI、serve、命令行共用，设一次就不用再管）：
+/// - strategy "auto"（默认）：先无 Cookie 直连，被拦截时依次试浏览器
+/// - strategy "browser"：只试指定浏览器，失败再回落到直连
+/// - strategy "none"：不用 Cookie
+/// - strategy "file"：用导出的 cookies.txt，失败再回落到直连
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AppSettings {
+    #[serde(default = "default_strategy")]
+    pub strategy: String,
+    #[serde(default = "default_browser")]
+    pub browser: String,
+    #[serde(default)]
+    pub cookie_file: Option<String>,
+    /// 打开 GUI 就自动启动嗅探服务
+    #[serde(default)]
+    pub serve_autostart: bool,
+    /// 视频页面模式（yt-dlp 解析）是否勾着
+    #[serde(default)]
+    pub yt_page: bool,
+    /// 保存到（空 = 当前目录）
+    #[serde(default)]
+    pub out_dir: String,
+    /// 线程数
+    #[serde(default = "default_threads")]
+    pub threads: usize,
+}
+
+fn default_strategy() -> String {
+    "auto".to_string()
+}
+
+fn default_browser() -> String {
+    "safari".to_string()
+}
+
+fn default_threads() -> usize {
+    8
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            strategy: default_strategy(),
+            browser: default_browser(),
+            cookie_file: None,
+            serve_autostart: false,
+            yt_page: false,
+            out_dir: String::new(),
+            threads: default_threads(),
+        }
+    }
+}
+
+/// 一次 yt-dlp 鉴权尝试：None = 不带 Cookie，Some = 用那个浏览器或 cookies.txt
+pub type CookieAttempt = Option<CookieSpec>;
+
+pub fn settings_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".rdl").join("settings.json")
+}
+
+pub fn load_settings() -> AppSettings {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(s: &AppSettings) {
+    if let Some(dir) = settings_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(s) {
+        let _ = std::fs::write(settings_path(), text);
+    }
+}
+
+pub fn attempt_label(a: &CookieAttempt) -> String {
+    match a {
+        None => "无 Cookie 直连".to_string(),
+        Some(CookieSpec::Browser(b)) => format!("浏览器 {}", b),
+        Some(CookieSpec::File(_)) => "cookies.txt".to_string(),
+    }
+}
+
+/// 按策略生成按优先级排列的鉴权尝试列表（韬侠的顺序：Safari 最稳，放最前；
+/// 用户这台 Mac 上有 Edge/Chromium/Firefox，没有 Chrome——没有的浏览器那档会
+/// 被 yt-dlp 秒拒（找不到 Cookie 库），不花时间，直接进下一个）。
+pub fn cookie_attempts(s: &AppSettings) -> Vec<CookieAttempt> {
+    const BROWSERS: [&str; 7] = ["safari", "chrome", "edge", "firefox", "chromium", "brave", "arc"];
+    match s.strategy.as_str() {
+        "none" => vec![None],
+        "browser" => vec![Some(CookieSpec::Browser(s.browser.clone())), None],
+        "file" => match &s.cookie_file {
+            Some(p) => vec![Some(CookieSpec::File(PathBuf::from(p))), None],
+            None => vec![None],
+        },
+        _ => {
+            let mut v = vec![None];
+            for b in BROWSERS {
+                v.push(Some(CookieSpec::Browser(b.to_string())));
+            }
+            v
+        }
+    }
+}
+
+/// 这个错误值不值得换个方式再试（韬侠的两组关键词）：
+/// 一组是站点拦截（要登录、机器人验证、429/403、nsig、player_response），
+/// 一组是 Cookie 没读到（找不到库、解密失败、钥匙串、打不开）。
+/// 不是这两类（比如视频不存在、私享视频）就别浪费时间，直接报错。
+fn error_needs_retry(text: &str) -> bool {
+    const AUTH_BLOCK_HINTS: &[&str] = &[
+        "sign in to confirm",
+        "not a bot",
+        "http error 429",
+        "http error 403",
+        "sign in to watch",
+        "log in",
+        "cookies",
+        "account",
+        "nsig",
+        "player_response",
+        "potd",
+    ];
+    const COOKIE_READ_HINTS: &[&str] = &[
+        "cookies-from-browser",
+        "could not find",
+        "cannot decrypt",
+        "failed to decrypt",
+        "keyring",
+        "cookies database",
+        "unable to open",
+        "browser",
+    ];
+    let low = text.to_lowercase();
+    AUTH_BLOCK_HINTS.iter().any(|h| low.contains(h))
+        || COOKIE_READ_HINTS.iter().any(|h| low.contains(h))
 }
 
 pub fn sanitize_filename(name: &str) -> String {
@@ -267,7 +433,7 @@ async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: 
 /// Cookie 的两种给法：浏览器名（--cookies-from-browser）或导出的 cookies.txt 文件（--cookies）。
 /// 文件那档最稳：从登录了 YouTube 的浏览器里用“Get cookies.txt LOCALLY”这类扩展导出，
 /// 不挑浏览器、不走钥匙串、不依赖浏览器有没有把 Cookie 存到磁盘上。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CookieSpec {
     Browser(String),
     File(PathBuf),
@@ -282,63 +448,71 @@ fn cookie_args(spec: &Option<CookieSpec>) -> Vec<String> {
 }
 
 async fn ytdlp_json(args: &[String]) -> Result<std::process::Output> {
-    tokio::process::Command::new("yt-dlp")
+    tokio::process::Command::new(ytdlp_bin())
         .args(args)
         .output()
         .await
         .context("调 yt-dlp 失败")
 }
 
-/// yt-dlp 解析页面：先用默认客户端；YouTube 弹“Sign in to confirm you're not a bot”
-/// 时换安卓客户端再试（安卓客户端常能绕过，但 SABR 实验可能只剩低清晰度）。
-/// 注意：浏览器里登录了不等于 yt-dlp 能用——yt-dlp 是独立进程，读不到浏览器的登录状态，
-/// 必须显式传 Cookie 才行。
-/// cookies 是 &mut：选的浏览器根本没有 Cookie 库（比如 Edge 没存过 Cookie 文件，
-/// yt-dlp 报 could not find ... cookies database）时，不会直接死掉——去掉 Cookie 再试一次，
-/// 没登录也可能靠安卓客户端绕过去；回退后调用方拿到的就是更新后的值，
-/// 后面原生下载那档也要带同一个 Cookie（或不带），不然又会撞上验证。
-/// 返回（JSON 文本，用的客户端：None=默认，Some("android")=安卓）。
-async fn fetch_yt_json(page_url: &str, cookies: &mut Option<CookieSpec>) -> Result<(Vec<u8>, Option<&'static str>)> {
+/// yt-dlp 解析页面：按鉴权尝试列表依次试（韬侠的自动模式）——先直连，被拦截时
+/// 换浏览器 Cookie 再试；每一步的错误先分类：不是拦截/读不到 Cookie 这类
+/// （比如视频不存在）就直接报错，不浪费时间。
+/// 链条走完还被拦，最后换安卓客户端再试一次（不带 Cookie；安卓客户端常能绕过，
+/// 但 SABR 实验可能只剩低清晰度）。
+/// 注意：浏览器里登录了不等于 yt-dlp 能用——yt-dlp 是独立进程，读不到浏览器的
+/// 登录状态，必须显式传 Cookie 才行。
+/// 返回（JSON 文本，用的客户端：None=默认，Some("android")=安卓，解析成功那档用的 Cookie）。
+/// 后面原生下载那档也要带同一个客户端参数和 Cookie，不然又会撞上验证。
+async fn fetch_yt_json(
+    page_url: &str,
+    attempts: &[CookieAttempt],
+) -> Result<(Vec<u8>, Option<&'static str>, CookieAttempt)> {
     let core: Vec<String> = vec!["-J".to_string(), "--no-playlist".to_string(), "--no-warnings".to_string()];
-    let mut attempt: Vec<String> = core.clone();
-    attempt.extend(cookie_args(cookies));
-    attempt.push(page_url.to_string());
-    let out = ytdlp_json(&attempt).await?;
-    if out.status.success() {
-        return Ok((out.stdout, None));
-    }
-    let mut err = String::from_utf8_lossy(&out.stderr).into_owned();
-    // Cookie 库找不到：去掉 Cookie 再试一次，不要因为这个直接失败
-    if cookies.is_some() && err.contains("could not find") && err.contains("cookies") {
-        println!("找不到这个浏览器的 Cookie 库（可能没在这个浏览器登录过 YouTube），改用无 Cookie 方式继续…");
-        *cookies = None;
-        let mut plain: Vec<String> = core.clone();
-        plain.push(page_url.to_string());
-        let out_b = ytdlp_json(&plain).await?;
-        if out_b.status.success() {
-            return Ok((out_b.stdout, None));
+    let mut last_err = String::new();
+    let mut last_retryable = false;
+    for (i, attempt) in attempts.iter().enumerate() {
+        // cookies.txt 文件被删了就直接跳过这档，不用等 yt-dlp 报错
+        if let Some(CookieSpec::File(p)) = attempt {
+            if !p.is_file() {
+                println!("cookies.txt 不存在：{}，跳过这档…", p.display());
+                continue;
+            }
         }
-        err = String::from_utf8_lossy(&out_b.stderr).into_owned();
+        println!("解析尝试：{}…", attempt_label(attempt));
+        let mut args: Vec<String> = core.clone();
+        args.extend(cookie_args(attempt));
+        args.push(page_url.to_string());
+        let out = ytdlp_json(&args).await?;
+        if out.status.success() {
+            return Ok((out.stdout, None, attempt.clone()));
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        last_retryable = error_needs_retry(&last_err);
+        if last_retryable && i + 1 < attempts.len() {
+            continue;
+        }
+        break;
     }
-    if !err.contains("not a bot") {
-        return Err(anyhow!("yt-dlp 解析失败：{}", err.trim()));
+    if !last_retryable {
+        return Err(anyhow!("yt-dlp 解析失败：{}", last_err.trim()));
     }
+    // 链条走完还被拦：换安卓客户端（不带 Cookie）最后试一次
     println!("YouTube 要求验证登录，换安卓客户端再试（清晰度可能低一些）…");
     let mut retry: Vec<String> = vec!["--extractor-args".to_string(), "youtube:player_client=android".to_string()];
     retry.extend(core.iter().cloned());
-    retry.extend(cookie_args(cookies));
     retry.push(page_url.to_string());
     let out2 = ytdlp_json(&retry).await?;
     if out2.status.success() {
-        return Ok((out2.stdout, Some("android")));
+        return Ok((out2.stdout, Some("android"), None));
     }
-    let err2 = String::from_utf8_lossy(&out2.stderr).into_owned();
-    let hint = if cookies.is_some() {
-        "（这个视频 YouTube 要求登录验证，安卓客户端也没绕过；可以换个浏览器，或从登录了 YouTube 的浏览器导出 cookies.txt 再试）"
-    } else {
-        "（这个视频 YouTube 要求登录验证，安卓客户端也没绕过；可以从登录了 YouTube 的浏览器导出 cookies.txt 再试，或换个网络再试）"
-    };
-    Err(anyhow!("yt-dlp 解析失败：{}{}", err2.trim(), hint))
+    let err2 = String::from_utf8_lossy(&out2.stderr).trim().to_string();
+    let tried: Vec<String> = attempts.iter().map(attempt_label).collect();
+    Err(anyhow!(
+        "yt-dlp 解析失败：{}\n\n已尝试：{}\n💡 提示：仍被站点拦截。请确认浏览器已登录 YouTube（设置里可换解锁方式），且 Chrome/Edge 读取 Cookie 前需先完全退出；也可以从登录了 YouTube 的浏览器导出 cookies.txt 再试，或换个网络再试。",
+        err2,
+        tried.join(" -> ")
+    ))
 }
 
 /// progress：有就把下载进度回写给调用方（GUI 的任务行就靠它刷进度条）；
@@ -350,7 +524,7 @@ pub async fn download_yt(
     threads: usize,
     limit: &Option<String>,
     quality: u32,
-    cookies: Option<CookieSpec>,
+    attempts: Vec<CookieAttempt>,
     progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
 ) -> Result<PathBuf> {
     check_ytdlp()?;
@@ -360,15 +534,7 @@ pub async fn download_yt(
     } else {
         println!("清晰度上限：{}p（短边；--quality 可改，0 为不设限）", quality);
     }
-    match &cookies {
-        Some(CookieSpec::Browser(b)) => {
-            println!("用 {} 的登录 Cookie 解析（浏览器要先登录 YouTube）", b)
-        }
-        Some(CookieSpec::File(p)) => println!("用 cookies.txt 解析：{}", p.display()),
-        None => {}
-    }
-    let mut cookies = cookies;
-    let (json, client) = fetch_yt_json(page_url, &mut cookies).await?;
+    let (json, client, cookies) = fetch_yt_json(page_url, &attempts).await?;
     let info: YtInfo = serde_json::from_slice(&json).context("yt-dlp 返回的 JSON 解析失败")?;
     let title = sanitize_filename(info.title.as_deref().unwrap_or("video"));
     let formats = info.formats.unwrap_or_default();
@@ -485,9 +651,9 @@ pub async fn download_yt(
             )
         },
     };
-    // 解析时换了客户端 / 用了 Cookie，这里也要带同一个（Cookie 回退后按回退后的值），
+    // 解析时换了客户端 / 用了 Cookie，这里也要带同一个（按解析成功那档的 Cookie），
     // 不然原生下载又会撞上验证
-    let mut dl_cmd = tokio::process::Command::new("yt-dlp");
+    let mut dl_cmd = tokio::process::Command::new(ytdlp_bin());
     if let Some(c) = client {
         dl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", c)]);
     }
@@ -509,7 +675,63 @@ pub async fn download_yt(
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, YtFormat};
+    use super::{cookie_attempts, error_needs_retry, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, CookieSpec, AppSettings, YtFormat};
+
+    #[test]
+    fn auto_attempts_start_with_no_cookies_then_browsers() {
+        let s = AppSettings::default();
+        assert_eq!(s.strategy, "auto");
+        let a = cookie_attempts(&s);
+        assert_eq!(a[0], None);
+        assert_eq!(a[1], Some(CookieSpec::Browser("safari".to_string())));
+        assert_eq!(a[2], Some(CookieSpec::Browser("chrome".to_string())));
+        assert!(a.iter().any(|x| x == &Some(CookieSpec::Browser("firefox".to_string()))));
+        assert!(a.iter().any(|x| x == &Some(CookieSpec::Browser("edge".to_string()))));
+        assert!(a.iter().any(|x| x == &Some(CookieSpec::Browser("chromium".to_string()))));
+    }
+
+    #[test]
+    fn browser_attempts_fall_back_to_no_cookies() {
+        let s = AppSettings {
+            strategy: "browser".to_string(),
+            browser: "edge".to_string(),
+            ..Default::default()
+        };
+        let a = cookie_attempts(&s);
+        assert_eq!(a, vec![Some(CookieSpec::Browser("edge".to_string())), None]);
+    }
+
+    #[test]
+    fn none_strategy_is_just_direct() {
+        let s = AppSettings {
+            strategy: "none".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(cookie_attempts(&s), vec![None]);
+    }
+
+    #[test]
+    fn file_attempts_fall_back_to_no_cookies() {
+        let s = AppSettings {
+            strategy: "file".to_string(),
+            cookie_file: Some("/tmp/cookies.txt".to_string()),
+            ..Default::default()
+        };
+        let a = cookie_attempts(&s);
+        assert_eq!(a.len(), 2);
+        assert!(matches!(a[0], Some(CookieSpec::File(_))));
+        assert_eq!(a[1], None);
+    }
+
+    #[test]
+    fn retry_classification() {
+        assert!(error_needs_retry("ERROR: [youtube] x: Sign in to confirm you're not a bot"));
+        assert!(error_needs_retry("ERROR: could not find edge cookies database in \"...\""));
+        assert!(error_needs_retry("ERROR: HTTP Error 429: Too Many Requests"));
+        assert!(error_needs_retry("Failed to decrypt cookie (keyring)"));
+        assert!(!error_needs_retry("ERROR: [youtube] x: This video is unavailable"));
+        assert!(!error_needs_retry("ERROR: [youtube] x: Private video"));
+    }
 
     fn fmt(url: &str, height: Option<u32>, vcodec: &str, acodec: &str, abr: Option<f64>) -> YtFormat {
         YtFormat {

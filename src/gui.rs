@@ -48,10 +48,18 @@ struct ServeTaskJson {
     error: String,
 }
 
-/// 扩展安装可选的浏览器（GUI 下拉框和 Cookie 下拉框共用顺序）
+/// 扩展安装可选的浏览器
 const EXT_BROWSERS: [&str; 4] = ["Chrome", "Edge", "Chromium", "Firefox"];
-/// Cookie 下拉框：0=不用，1..=4 对应 EXT_BROWSERS，5=选导出的 cookies.txt 文件
-const COOKIE_BROWSERS: [&str; 6] = ["不用", "Chrome", "Edge", "Chromium", "Firefox", "cookies.txt 文件…"];
+/// 解锁方式下拉框（韬侠的 Cookie 策略）：自动 = 先直连，被拦截时依次试浏览器；
+/// 指定浏览器 = 只试那一个，失败回落直连；不用 = 跳过 Cookie；cookies.txt = 用导出的文件
+const STRATEGIES: [(&str, &str); 4] = [
+    ("自动（推荐）", "auto"),
+    ("指定浏览器", "browser"),
+    ("不用 Cookie", "none"),
+    ("cookies.txt 文件…", "file"),
+];
+/// 指定浏览器时可选的浏览器（Safari 在 macOS 上最稳，放最前）
+const AUTH_BROWSERS: [&str; 5] = ["Safari", "Chrome", "Edge", "Chromium", "Firefox"];
 
 pub struct DownloaderApp {
     url_input: String,
@@ -59,15 +67,31 @@ pub struct DownloaderApp {
     threads: usize,
     limit_input: String,
     yt_page: bool, // 勾上 = 视频页面，走 yt-dlp 解析（rdl yt），不勾 = 直链/流媒体
-    cookie_browser: usize, // yt 模式用的登录 Cookie：0=不用，1=Chrome，2=Edge，3=Chromium，4=Firefox，5=cookies.txt 文件
-    cookie_file: Option<PathBuf>, // 选了 cookies.txt 时导出的文件路径
-    last_cookie_choice: usize,    // 上一帧的 Cookie 选择，用来发现“刚切到 cookies.txt”并弹文件框
+    auth: yt::AppSettings, // 持久化设置（~/.rdl/settings.json），改了就存
+    settings_dirty: bool,
+    last_strategy: String, // 上一帧的解锁方式，用来发现“刚切到 cookies.txt”并弹文件框
+    serve_autostart: bool, // 打开就启动嗅探（存在设置里）
     ext_browser: usize,    // 装扩展时选的浏览器：下标对应 EXT_BROWSERS
     tasks: Arc<Mutex<Vec<GuiTask>>>,
     log: Arc<Mutex<Vec<String>>>,
     next_id: usize,
     serve_ok: Arc<Mutex<bool>>,
     serve_local: Arc<Mutex<bool>>, // 本窗口已经点了“启动嗅探服务”
+}
+
+impl DownloaderApp {
+    /// 设置改了就存回 ~/.rdl/settings.json（界面偏好也一起写回去）
+    fn save_settings_if_dirty(&mut self) {
+        if !self.settings_dirty {
+            return;
+        }
+        self.auth.yt_page = self.yt_page;
+        self.auth.threads = self.threads;
+        self.auth.out_dir = self.out_input.trim().to_string();
+        self.auth.serve_autostart = self.serve_autostart;
+        yt::save_settings(&self.auth);
+        self.settings_dirty = false;
+    }
 }
 
 impl DownloaderApp {
@@ -136,22 +160,29 @@ impl DownloaderApp {
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
-        Self {
+        let auth = yt::load_settings();
+        let mut app = Self {
             url_input: String::new(),
-            out_input: String::new(),
-            threads: 8,
+            out_input: auth.out_dir.clone(),
+            threads: auth.threads,
             limit_input: String::new(),
-            yt_page: false,
-            cookie_browser: 0,
-            cookie_file: None,
-            last_cookie_choice: 0,
+            yt_page: auth.yt_page,
+            last_strategy: auth.strategy.clone(),
+            serve_autostart: auth.serve_autostart,
+            auth,
+            settings_dirty: false,
             ext_browser: 0,
             tasks,
             log: Arc::new(Mutex::new(vec!["就绪：填链接，点开始下载。".to_string()])),
             next_id: 1,
             serve_ok,
             serve_local: Arc::new(Mutex::new(false)),
+        };
+        // 上次关的时候开着“打开就启动嗅探”，这次打开就直接跑起来，不用再点
+        if app.serve_autostart {
+            app.start_serve();
         }
+        app
     }
 
     /// 点一下就在本窗口里把嗅探服务跑起来（127.0.0.1:8472），关窗口即停；
@@ -269,21 +300,19 @@ impl DownloaderApp {
         // 没填保存到 → 标题.mp4 存当前目录；填了文件夹 → 标题.mp4 存进去；
         // 填了完整文件路径 → 就用那个名字。
         let yt_page = self.yt_page;
-        // 登录 Cookie：只在视频页面模式下用；浏览器要先登录 YouTube。
-        // 注意：浏览器里登录了不等于 yt-dlp 能用——必须显式传 Cookie 才行。
-        let cookies: Option<yt::CookieSpec> = if yt_page {
-            match self.cookie_browser {
-                0 => None,
-                5 => self.cookie_file.clone().map(yt::CookieSpec::File),
-                i => Some(yt::CookieSpec::Browser(COOKIE_BROWSERS[i].to_lowercase())),
-            }
+        // 解锁按设置里的策略来（默认自动：先直连，被拦截时依次试浏览器）；
+        // 只在视频页面模式下用。注意：浏览器里登录了不等于 yt-dlp 能用——
+        // 必须显式传 Cookie 才行。
+        let attempts = if yt_page {
+            yt::cookie_attempts(&self.auth)
         } else {
-            None
+            vec![None]
         };
-        if let Some(yt::CookieSpec::Browser(b)) = &cookies {
-            if b != "firefox" {
-                self.log("提示：Chrome/Edge/Chromium 的 Cookie 要过系统钥匙串，可能会弹一次授权框，点“允许”。".to_string());
-            }
+        if yt_page
+            && self.auth.strategy == "browser"
+            && ["chrome", "edge", "chromium"].contains(&self.auth.browser.as_str())
+        {
+            self.log("提示：Chrome/Edge/Chromium 的 Cookie 要过系统钥匙串，可能会弹一次授权框，点“允许”。".to_string());
         }
         let yt_out: Option<PathBuf> = if yt_page && !out_trimmed.is_empty() {
             Some(PathBuf::from(&out_trimmed))
@@ -327,7 +356,7 @@ impl DownloaderApp {
                 sniffed: false,
             });
         }
-        self.log(format!("开始：{} → {}", url, out));
+        self.log(format!("开始：{} -> {}", url, out));
         let tasks = self.tasks.clone();
         let log = self.log.clone();
         std::thread::spawn(move || {
@@ -397,7 +426,7 @@ impl DownloaderApp {
                 let res = if yt_page {
                     // 视频页面：yt-dlp 解析，默认上限 1080p（和命令行 rdl yt 一样）；
                     // 进度回写到任务行（m3u8 / 直链两档有，yt-dlp 原生合并那档没有）
-                    yt::download_yt(&url, &yt_out, threads, &lim_opt, 1080, cookies, Some(cb.clone())).await
+                    yt::download_yt(&url, &yt_out, threads, &lim_opt, 1080, attempts, Some(cb.clone())).await
                 } else if is_stream {
                     stream::download_stream(&url, &out_path, threads, None, lim.clone(), cb)
                         .await
@@ -540,21 +569,29 @@ impl eframe::App for DownloaderApp {
                 ui.label("保存到：");
                 // 输入框不能占满整行，否则后面的“浏览…”按钮会被挤出界面看不见
                 let w = (ui.available_width() - 70.0).max(200.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.out_input)
-                        .hint_text("不填存当前目录；填文件夹或文件路径，也可点浏览选文件夹")
-                        .desired_width(w),
-                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.out_input)
+                            .hint_text("不填存当前目录；填文件夹或文件路径，也可点浏览选文件夹")
+                            .desired_width(w),
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
                 // 原生文件夹选择框（macOS 是访达的选框）；取消返回 None，不动原值
                 if ui.button("浏览…").clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         self.out_input = dir.to_string_lossy().to_string();
+                        self.settings_dirty = true;
                     }
                 }
             });
             ui.horizontal(|ui| {
                 ui.label("线程：");
-                ui.add(egui::Slider::new(&mut self.threads, 1..=32));
+                if ui.add(egui::Slider::new(&mut self.threads, 1..=32)).changed() {
+                    self.settings_dirty = true;
+                }
                 ui.label("限速：");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.limit_input)
@@ -562,46 +599,9 @@ impl eframe::App for DownloaderApp {
                         .desired_width(80.0),
                 );
                 // 视频页面（YouTube、Shorts 等）勾这个走 yt-dlp 解析，不勾按直链下
-                ui.checkbox(&mut self.yt_page, "视频页面（yt-dlp 解析）");
-                // 登录 Cookie：只有勾了视频页面才有用；浏览器要先登录 YouTube
-                ui.label("Cookie：");
-                // 选了 cookies.txt 文件时，下拉框显示已选的文件名
-                let cookie_label = if self.cookie_browser == 5 {
-                    self.cookie_file
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "cookies.txt 文件…".to_string())
-                } else {
-                    COOKIE_BROWSERS[self.cookie_browser].to_string()
-                };
-                ui.add_enabled_ui(self.yt_page, |ui| {
-                    egui::ComboBox::from_id_salt("cookie_browser")
-                        .selected_text(cookie_label)
-                        .show_ui(ui, |ui| {
-                            for (i, b) in COOKIE_BROWSERS.iter().enumerate() {
-                                ui.selectable_value(&mut self.cookie_browser, i, *b);
-                            }
-                        });
-                });
-                // 刚切到“cookies.txt 文件…”：弹文件框让用户选导出的文件；
-                // 取消就退回“不用”，选了就记下路径
-                if self.cookie_browser == 5 && self.last_cookie_choice != 5 {
-                    match rfd::FileDialog::new().add_filter("cookies.txt", &["txt"]).pick_file() {
-                        Some(p) => {
-                            let name = p
-                                .file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            self.log(format!("已选 cookies.txt：{}（从登录了 YouTube 的浏览器导出）", name));
-                            self.cookie_file = Some(p);
-                        }
-                        None => {
-                            self.cookie_browser = 0;
-                        }
-                    }
+                if ui.checkbox(&mut self.yt_page, "视频页面（yt-dlp 解析）").changed() {
+                    self.settings_dirty = true;
                 }
-                self.last_cookie_choice = self.cookie_browser;
                 if ui.button("开始下载").clicked() {
                     self.start_download();
                 }
@@ -609,6 +609,96 @@ impl eframe::App for DownloaderApp {
                     let mut tasks = self.tasks.lock().unwrap();
                     tasks.retain(|t| t.status != "完成");
                 }
+            });
+            // 解锁方式（韬侠的 Cookie 策略）：设一次就存下来，下次打开不用再选。
+            // 只有勾了视频页面才有用；浏览器要先登录 YouTube。
+            ui.horizontal(|ui| {
+                ui.label("解锁：");
+                let mut strat = self.auth.strategy.clone();
+                ui.add_enabled_ui(self.yt_page, |ui| {
+                    egui::ComboBox::from_id_salt("cookie_strategy")
+                        .selected_text(
+                            STRATEGIES
+                                .iter()
+                                .find(|(_, v)| *v == strat)
+                                .map(|(l, _)| *l)
+                                .unwrap_or("自动（推荐）"),
+                        )
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            for (label, value) in STRATEGIES {
+                                ui.selectable_value(&mut strat, value.to_string(), label);
+                            }
+                        });
+                });
+                if strat != self.auth.strategy {
+                    self.auth.strategy = strat;
+                    self.settings_dirty = true;
+                }
+                if self.auth.strategy == "browser" {
+                    let mut b = self.auth.browser.clone();
+                    ui.add_enabled_ui(self.yt_page, |ui| {
+                        egui::ComboBox::from_id_salt("auth_browser")
+                            .selected_text(
+                                AUTH_BROWSERS
+                                    .iter()
+                                    .find(|n| n.to_lowercase() == b)
+                                    .copied()
+                                    .unwrap_or("Safari"),
+                            )
+                            .width(90.0)
+                            .show_ui(ui, |ui| {
+                                for name in AUTH_BROWSERS {
+                                    ui.selectable_value(&mut b, name.to_lowercase(), name);
+                                }
+                            });
+                    });
+                    if b != self.auth.browser {
+                        self.auth.browser = b;
+                        self.settings_dirty = true;
+                    }
+                    ui.label("只试这个浏览器，失败回落直连。");
+                } else if self.auth.strategy == "file" {
+                    let label = self
+                        .auth
+                        .cookie_file
+                        .as_ref()
+                        .and_then(|p| PathBuf::from(p).file_name().map(|s| s.to_string_lossy().to_string()))
+                        .unwrap_or_else(|| "选 cookies.txt…".to_string());
+                    if ui.add_enabled(self.yt_page, egui::Button::new(label)).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("cookies.txt", &["txt"]).pick_file() {
+                            self.log(format!(
+                                "已选 cookies.txt：{}（从登录了 YouTube 的浏览器导出）",
+                                p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+                            ));
+                            self.auth.cookie_file = Some(p.to_string_lossy().to_string());
+                            self.settings_dirty = true;
+                        }
+                    }
+                    ui.label("从登录了 YouTube 的浏览器导出，失败回落直连。");
+                } else if self.auth.strategy == "none" {
+                    ui.label("跳过 Cookie，撞上验证就换安卓客户端再试。");
+                } else {
+                    ui.label("先直连，被拦时依次试 Safari -> Chrome -> Edge -> Firefox -> Chromium -> Brave -> Arc。");
+                }
+                // 刚切到“cookies.txt 文件…”且还没选过文件：直接弹文件框；取消就退回自动
+                if self.auth.strategy == "file" && self.last_strategy != "file" && self.auth.cookie_file.is_none() {
+                    match rfd::FileDialog::new().add_filter("cookies.txt", &["txt"]).pick_file() {
+                        Some(p) => {
+                            self.log(format!(
+                                "已选 cookies.txt：{}（从登录了 YouTube 的浏览器导出）",
+                                p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+                            ));
+                            self.auth.cookie_file = Some(p.to_string_lossy().to_string());
+                            self.settings_dirty = true;
+                        }
+                        None => {
+                            self.auth.strategy = "auto".to_string();
+                            self.settings_dirty = true;
+                        }
+                    }
+                }
+                self.last_strategy = self.auth.strategy.clone();
             });
             ui.separator();
             let serve_ok = *self.serve_ok.lock().unwrap();
@@ -626,6 +716,10 @@ impl eframe::App for DownloaderApp {
                     } else {
                         ui.label("嗅探服务未启动（要抓浏览器视频，先点启动）");
                     }
+                }
+                // 勾上：下次打开 GUI 就自动启动嗅探，不用再点（也存在设置里）
+                if ui.checkbox(&mut self.serve_autostart, "打开就启动嗅探").changed() {
+                    self.settings_dirty = true;
                 }
             });
             ui.horizontal(|ui| {
@@ -717,6 +811,8 @@ impl eframe::App for DownloaderApp {
                     ui.label(line);
                 }
             });
+            // 设置改了就存回 ~/.rdl/settings.json（只在改了的那帧写一次）
+            self.save_settings_if_dirty();
         });
     }
 }

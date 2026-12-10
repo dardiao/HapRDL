@@ -1,6 +1,6 @@
 [package]
 name = "rust-downloader"
-version = "0.6.10"
+version = "0.7.0"
 edition = "2021"
 description = "Rust 自研下载器 V3：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
 license = "MIT"

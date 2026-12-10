@@ -1,9 +1,16 @@
 // rdl 视频嗅探 — background service worker
 // 只监听，不拦截、不改请求：看到 .m3u8/.mpd/.mp4/.m4s/.ts 就记下来，
 // 等用户在 popup 里点下载，才 POST 到本机 rdl serve（127.0.0.1:8472）。
+// YouTube 视频页面例外：油管的 videoplayback 链接没有 .mp4 这类后缀，抓不到流，
+// 所以打开 watch/shorts/live 页面就直接把页面地址发过去，让 rdl 走 yt-dlp 解析下载。
 
 const MEDIA_RE = /\.(m3u8|mpd|mp4|m4s|m4v|m4a|ts)(\?|#|$)/i;
+const YT_PAGE_RE = /^(?:https?:\/\/)?(?:www\.|m\.)?(?:youtube\.com\/(?:watch|shorts|live)|youtu\.be\/)/i;
 const SERVER = "http://127.0.0.1:8472";
+
+function isYouTubePage(url) {
+  return YT_PAGE_RE.test(url || "");
+}
 
 async function remember(tabId, url) {
   if (!tabId || tabId < 0) return;
@@ -31,12 +38,26 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   chrome.storage.local.remove(`tab_${tabId}`);
 });
 
-// 发给本机 rdl serve 下载：popup 和右键菜单共用
-async function sendToRdl(url, title) {
+// 打开油管视频页面就自动发给 rdl（和嗅探其它视频一个路子：看到就下）。
+// serve 那边会按链接去重，同一个视频打开多次也不会重复建任务；
+// 本地服务没开就静静失败，等用户在 rdl 里点启动嗅探服务。
+chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
+  if (changeInfo.status !== "complete" || !tab.url || !isYouTubePage(tab.url)) return;
+  try {
+    await sendToRdl(tab.url, tab.title || null, "yt");
+  } catch (e) {
+    // ignore：服务没开
+  }
+});
+
+// 发给本机 rdl serve 下载：popup 和右键菜单共用；kind "yt" = 视频页面，走 yt-dlp 解析
+async function sendToRdl(url, title, kind) {
+  const body = { url, title: title || null };
+  if (kind) body.kind = kind;
   const res = await fetch(`${SERVER}/sniff`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url, title: title || null }),
+    body: JSON.stringify(body),
   });
   return res.json();
 }
@@ -72,7 +93,7 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.action === "send") {
-    sendToRdl(msg.url, msg.title || null)
+    sendToRdl(msg.url, msg.title || null, msg.kind || null)
       .then((j) => sendResponse({ ok: true, id: j.id }))
       .catch((e) => sendResponse({ ok: false, error: String(e) }));
     return true; // 异步回

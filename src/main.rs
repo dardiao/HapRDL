@@ -516,16 +516,19 @@ async fn main() -> Result<()> {
         }
         Some(Command::Serve { port }) => serve::run_serve(port).await,
         Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser, cookies }) => {
-            let cookie_spec = match (cookies, cookies_from_browser) {
+            // 命令行给了 Cookie 就只按给的来（浏览器那档失败再回落直连）；
+            // 没给就用 GUI 里设好存在 ~/.rdl/settings.json 的解锁策略（默认自动：
+            // 先直连，被拦截时依次试 Safari → Chrome → Edge → Firefox → Chromium → Brave → Arc）
+            let attempts = match (cookies, cookies_from_browser) {
                 (Some(f), Some(_)) => {
                     println!("同时给了浏览器 Cookie 和 cookies.txt，用 cookies.txt");
-                    Some(yt::CookieSpec::File(f))
+                    vec![Some(yt::CookieSpec::File(f)), None]
                 }
-                (Some(f), None) => Some(yt::CookieSpec::File(f)),
-                (None, Some(b)) => Some(yt::CookieSpec::Browser(b)),
-                (None, None) => None,
+                (Some(f), None) => vec![Some(yt::CookieSpec::File(f)), None],
+                (None, Some(b)) => vec![Some(yt::CookieSpec::Browser(b)), None],
+                (None, None) => yt::cookie_attempts(&yt::load_settings()),
             };
-            match yt::download_yt(&url, &output, threads, &limit, quality, cookie_spec, None).await {
+            match yt::download_yt(&url, &output, threads, &limit, quality, attempts, None).await {
                 Ok(p) => {
                     println!("完成：{}", p.display());
                     Ok(())

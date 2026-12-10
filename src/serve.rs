@@ -1,9 +1,10 @@
 //! 本地嗅探服务（V3）：`rdl serve`
 //!
 //! 只绑 127.0.0.1:8472，本机浏览器扩展才能连，外网连不进来。
-//! - POST /sniff {"url": "...", "title": "..."}：扩展把抓到的视频链接发过来，
-//!   服务端立刻开下（直链走 engine，.m3u8/.mpd 走 stream，HF 链接走 HF 模式），
-//!   存在 ~/Downloads（没有就存在当前目录）。
+//! - POST /sniff {"url": "...", "title": "...", "kind": "yt"}：扩展把抓到的视频链接发过来，
+//!   服务端立刻开下（YouTube 页面走 yt-dlp 解析，按 ~/.rdl/settings.json 里的解锁策略；
+//!   直链走 engine，.m3u8/.mpd 走 stream，HF 链接走 HF 模式），存在 ~/Downloads（没有就存在当前目录）。
+//!   同一个链接正在下就不重复建任务，直接返回已有的任务 id。
 //! - GET /tasks：任务列表（GUI 轮询这个接口，把嗅探任务显示出来）。
 //! - GET /：健康检查。
 //!
@@ -36,6 +37,19 @@ pub struct ServeTask {
 pub struct SniffReq {
     pub url: String,
     pub title: Option<String>,
+    /// "yt" = 视频页面（YouTube 等），走 yt-dlp 解析；不填按链接类型自动判断
+    pub kind: Option<String>,
+}
+
+/// YouTube 视频页面（watch / shorts / live / youtu.be 短链）：扩展嗅探到打开的
+/// 油管页面就按这个判断，走 yt-dlp 解析而不是当直链下。
+pub fn is_yt_page(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    (low.contains("youtube.com/watch")
+        || low.contains("youtube.com/shorts")
+        || low.contains("youtube.com/live")
+        || low.contains("youtu.be/"))
+        && (low.starts_with("http://") || low.starts_with("https://"))
 }
 
 #[derive(Debug, Serialize)]
@@ -62,6 +76,17 @@ fn downloads_dir() -> PathBuf {
 
 async fn handle_sniff(State(state): State<AppState>, Json(req): Json<SniffReq>) -> Json<SniffResp> {
     let url = req.url.trim().to_string();
+    // 同一个链接正在排队/下载就不重复建任务（打开油管页面会触发多次上报）
+    {
+        let tasks = state.tasks.lock().unwrap();
+        if let Some(t) = tasks
+            .iter()
+            .find(|t| t.url == url && (t.status == "排队" || t.status == "下载中"))
+        {
+            return Json(SniffResp { id: t.id, status: t.status.clone() });
+        }
+    }
+    let is_yt = req.kind.as_deref() == Some("yt") || is_yt_page(&url);
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let mut name = filename_from_url(&url);
     if stream::is_stream_url(&url) {
@@ -141,7 +166,12 @@ async fn handle_sniff(State(state): State<AppState>, Json(req): Json<SniffReq>) 
         let is_hf = hf::is_hf_url(&url);
         let threads = if is_hf { 16 } else { 8 };
         let auth = if is_hf { hf::token() } else { None };
-        let res = if is_stream {
+        // 视频页面（YouTube 等）：走 yt-dlp 解析，解锁策略读 ~/.rdl/settings.json
+        // （GUI 里设一次，serve 和命令行都跟着用）；文件名按视频标题定，下完回写任务行
+        let res = if is_yt {
+            let attempts = crate::yt::cookie_attempts(&crate::yt::load_settings());
+            crate::yt::download_yt(&url, &Some(downloads_dir()), 8, &None, 1080, attempts, Some(cb.clone())).await
+        } else if is_stream {
             stream::download_stream(&url, &out, threads, None, None, cb)
                 .await
                 .map(|_| out.clone())
