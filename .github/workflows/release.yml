@@ -83,6 +83,11 @@ jobs:
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
+      # 必须先 checkout：gh release create --generate-notes 要跑 git 生成更新说明，
+      # 没有 .git 目录会报 "fatal: not a git repository"（这就是这次失败的原因）。
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
