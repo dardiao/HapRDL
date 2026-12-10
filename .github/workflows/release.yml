@@ -15,7 +15,9 @@ permissions:
 jobs:
   build-macos:
     name: Build HapRDL for macOS (Apple Silicon)
-    runs-on: macos-14
+    # macos-14 已被 GitHub 下掉（“The configuration 'macos-14-arm64-us-default' is not supported”），
+    # 用 macos-latest（Apple Silicon 镜像，和 windows-latest 一样的路子）
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
