@@ -1,0 +1,98 @@
+name: Release
+
+# 推 v* tag（例如 v0.7.4）就编 macOS Apple Silicon + Windows x64 两个包，
+# 建 GitHub Release 并把两个 zip 挂上去（照 hapcli 的 windows-build.yml 的路子，
+# 只是 macOS 和建 Release 也放在同一个 workflow 里，不用手动在网页上建）。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build HapRDL for macOS (Apple Silicon)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package
+        run: |
+          mkdir -p "HapRDL-${GITHUB_REF_NAME#v}"
+          cp target/release/haprdl "HapRDL-${GITHUB_REF_NAME#v}/haprdl"
+          cp -R extension "HapRDL-${GITHUB_REF_NAME#v}/extension"
+          cp assets/icon.png "HapRDL-${GITHUB_REF_NAME#v}/icon.png"
+          cp README.md "HapRDL-${GITHUB_REF_NAME#v}/README.md"
+          cp run-serve.command "HapRDL-${GITHUB_REF_NAME#v}/run-serve.command"
+          ditto -c -k --sequesterRsrc --keepParent "HapRDL-${GITHUB_REF_NAME#v}" "HapRDL-${GITHUB_REF_NAME#v}-macos-aarch64.zip"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HapRDL-macos-aarch64
+          path: "HapRDL-${{ github.ref_name }}-macos-aarch64.zip"
+
+  build-windows:
+    name: Build HapRDL for Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        env:
+          # 静态链接 VC++ 运行库：目标机器无需安装 VCRUNTIME140.dll
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
+          New-Item -ItemType Directory -Force -Path "HapRDL-$ver" | Out-Null
+          Copy-Item target/release/haprdl.exe "HapRDL-$ver/haprdl.exe"
+          Copy-Item -Recurse extension "HapRDL-$ver/extension"
+          Copy-Item assets/icon.png "HapRDL-$ver/icon.png"
+          Copy-Item assets/icon.ico "HapRDL-$ver/icon.ico"
+          Copy-Item README.md "HapRDL-$ver/README.md"
+          Compress-Archive -Path "HapRDL-$ver" -DestinationPath "HapRDL-$ver-windows-x86_64.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HapRDL-windows-x86_64
+          path: "HapRDL-${{ github.ref_name }}-windows-x86_64.zip"
+
+  release:
+    name: Create GitHub Release
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release and attach zips
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "HapRDL ${{ github.ref_name }}" \
+            --generate-notes \
+            dist/HapRDL-*-macos-aarch64.zip \
+            dist/HapRDL-*-windows-x86_64.zip
