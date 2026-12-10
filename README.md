@@ -1,6 +1,6 @@
 # HapRDL（图形界面 + 视频嗅探）
 
-HapRDL，当前版本 0.7.8：图形界面 + 浏览器视频嗅探 + yt-dlp 解析（V2.1 的 HF、V2 的流媒体、V1.2 的限速 + 任务队列 + 分类归档都在）。
+HapRDL，当前版本 0.7.9：图形界面 + 浏览器视频嗅探 + yt-dlp 解析（V2.1 的 HF、V2 的流媒体、V1.2 的限速 + 任务队列 + 分类归档都在）。
 
 V3 改动：
 - GUI：`haprdl gui` 打开 egui 下载管理器（填链接、线程、限速、任务列表、进度、日志），直链、流媒体、HF 链接都支持；轮询嗅探服务，扩展抓到的视频出现在同一个列表。中文显示：内嵌了思源黑体 SC 子集（`assets/NotoSansSC-subset.ttf`，7.4MB，生成方法见 `assets/README.md`）——egui 不认系统字体，它用的 ab_glyph 只读 TTF 读不了 .ttc/.otf，不内嵌中文全是方框
@@ -23,6 +23,7 @@ V3 改动：
 - 0.7.6：修 0.7.5 的 .app 双击没反应：haprdl 不带参数只打印用法就退出，.app 的主程序直接是 haprdl 时双击就是这结果。现在 .app 的主程序改成启动器脚本 assets/launch-gui.sh（拷进包里叫 HapRDL，Info.plist 的 CFBundleExecutable 也改成它），双击时它带 `gui` 参数启动界面；exec 之后进程就是 haprdl 本身，更新器认到的路径不变。顺带修了 Dock 图标四周带白底：图标 PNG 四角本来是不透明白色，改成透明圆角（assets/icon.png、icon-256.png、icon.ico、extension/icon.png、HapRDL.icns 一起重生成）
 - 0.7.7：修 0.7.6 的 macOS 包是空壳：启动器在包里叫 HapRDL，但 macOS 默认大小写不敏感，HapRDL 和二进制 haprdl 是同一个文件，CI 打包时启动器把 16MB 的二进制盖成了 361 字节的脚本，包里只剩脚本、没有程序（Linux 上两个名字能共存，本地验证没发现）。现在启动器在包里改叫 HapRDL-launcher（Info.plist 的 CFBundleExecutable 跟着改），打包步骤里加了校验——二进制不存在或小于 1MB 就直接失败，不再悄悄发空壳包。这版也带上了 0.7.6 的透明圆角图标（v0.7.6 的 Release 里 macOS 包用的还是旧图标）
 - 0.7.8：和 0.7.7 的程序一模一样，只换了 CI 编 macOS 用的机器：macos-latest 的 arm64 池子挤爆了，v0.7.7 两次都 15 分钟抢不到机器（一次没分到，一次分到了又取消），改成 macos-15（另一个池子）。编出来的程序一样，只是换个系统版本编译
+- 0.7.9：换图标：原来的白 H 太普通，换成落日橙渐变 + 圆润白色 H，右竖直接流成下载箭头（assets/icon.png、icon-256.png、icon.ico、extension/icon.png、HapRDL.icns 一起重生成，四角透明圆角不变）
 - 0.6.3：下载站的链接本身没文件名时（比如 `/1109824?module=download…`），改用服务器响应头 `Content-Disposition` 里的真名（比如 `xxx.exe`），支持 `filename=` 和中文的 `filename*=UTF-8''…` 两种写法；GUI、命令行直接下载、`haprdl serve` 三条路都用。用户自己填了完整文件路径时不改动，以用户为准
 - 0.6.4：服务器连文件名也不给时，下完按文件头魔数自动补后缀——没后缀的文件才补，认得出才补：MZ→exe、%PDF→pdf、PK→zip、PNG/JPG/GIF/WEBP、ftyp→mp4、gz/7z/rar/tar；已有后缀的不动，认不出的也不动（比如纯文本）。GUI 任务列表和日志、命令行完成行都会显示补完后的名字
 - 嗅探：`haprdl serve` 起本地服务（只绑 127.0.0.1:8472），`extension/` 是 Chrome 扩展：抓 `.m3u8`/`.mpd`/`.mp4` 链接，点下载发给本机服务，文件存 `~/Downloads`
