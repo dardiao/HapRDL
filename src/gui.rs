@@ -109,8 +109,7 @@ struct GuiTaskSave {
 }
 
 fn gui_tasks_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".haprdl").join("gui_tasks.json")
+    yt::home_dir().join(".haprdl").join("gui_tasks.json")
 }
 
 #[derive(Debug, Deserialize, Clone)]

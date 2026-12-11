@@ -89,8 +89,7 @@ pub fn filename_from_url(url: &str) -> String {
 }
 
 pub fn store_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".haprdl").join("tasks.json")
+    crate::yt::home_dir().join(".haprdl").join("tasks.json")
 }
 
 pub fn load() -> Vec<Task> {

@@ -179,26 +179,27 @@ fn default_user_agent() -> String {
 
 /// 默认四类下载目录（照 Gopeed 的分类）：音乐/视频/文档/程序
 pub fn default_categories() -> Vec<CategorySetting> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = home_dir();
+    let dl = |sub: &str| home.join("Downloads").join(sub).to_string_lossy().to_string();
     vec![
         CategorySetting {
             name: "音乐".to_string(),
-            dir: format!("{home}/Downloads/Music"),
+            dir: dl("Music"),
             suffixes: "mp3, flac, wav, aac, ogg, m4a, wma, ape".to_string(),
         },
         CategorySetting {
             name: "视频".to_string(),
-            dir: format!("{home}/Downloads/Video"),
+            dir: dl("Video"),
             suffixes: "mp4, mkv, avi, mov, wmv, flv, webm, m4v, mpg, mpeg, 3gp".to_string(),
         },
         CategorySetting {
             name: "文档".to_string(),
-            dir: format!("{home}/Downloads/Document"),
+            dir: dl("Document"),
             suffixes: "pdf, doc, docx, xls, xlsx, ppt, pptx, txt, md, csv, epub, rtf".to_string(),
         },
         CategorySetting {
             name: "程序".to_string(),
-            dir: format!("{home}/Downloads/Program"),
+            dir: dl("Program"),
             suffixes: "exe, msi, msix, apk, dmg, deb, rpm, pkg, appimage".to_string(),
         },
     ]
@@ -264,22 +265,27 @@ impl Default for AppSettings {
     }
 }
 
+/// 家目录：先找 HOME（macOS/Linux），没有再找 USERPROFILE（Windows 的 cmd 里一般没有 HOME）。
+/// 都没有才退回当前目录。只认 HOME 的话，Windows 上设置会写到运行目录下的 .haprdl 里。
+pub fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
 /// 一次 yt-dlp 鉴权尝试：None = 不带 Cookie，Some = 用那个浏览器或 cookies.txt
 pub type CookieAttempt = Option<CookieSpec>;
 
 pub fn settings_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".haprdl").join("settings.json")
+    home_dir().join(".haprdl").join("settings.json")
 }
 
 /// 数据目录改名：~/.rdl → ~/.haprdl。第一次运行时把老目录里的设置和任务搬过来，老目录留着不动。
 pub fn migrate_legacy_data_dir() {
-    let home = match std::env::var("HOME") {
-        Ok(h) => h,
-        Err(_) => return,
-    };
-    let legacy = PathBuf::from(&home).join(".rdl");
-    let new = PathBuf::from(&home).join(".haprdl");
+    let home = home_dir();
+    let legacy = home.join(".rdl");
+    let new = home.join(".haprdl");
     if !legacy.is_dir() || new.is_dir() {
         return;
     }

@@ -65,11 +65,9 @@ struct AppState {
 }
 
 fn downloads_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        let d = PathBuf::from(home).join("Downloads");
-        if d.is_dir() {
-            return d;
-        }
+    let d = crate::yt::home_dir().join("Downloads");
+    if d.is_dir() {
+        return d;
     }
     PathBuf::from(".")
 }
