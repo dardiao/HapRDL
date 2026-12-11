@@ -300,7 +300,7 @@ pub fn cargo_bin() -> PathBuf {
 
 /// 在源码目录编译 release 版；on_line 收到 cargo 的进度行（最新一行就行，界面只显示一行）。
 /// 取消标志在每行之间检查，置了就杀掉 cargo 进程。
-/// 返回编好的二进制路径（<源码>/target/release/haprdl）。
+/// 返回编好的二进制路径（<源码>/target/release/haprdl，Windows 上是 haprdl.exe）。
 pub fn build_release(
     src_dir: &Path,
     cancel: &AtomicBool,
@@ -374,9 +374,10 @@ pub fn build_release(
     if !status.success() {
         return Err(anyhow!("cargo build --release 失败（退出码 {}）", status));
     }
-    let bin = src_dir.join("target").join("release").join("haprdl");
+    let bin_name = format!("haprdl{}", std::env::consts::EXE_SUFFIX);
+    let bin = src_dir.join("target").join("release").join(&bin_name);
     if !bin.is_file() {
-        return Err(anyhow!("编译完了但没找到 target/release/haprdl"));
+        return Err(anyhow!("编译完了但没找到 target/release/{bin_name}"));
     }
     Ok(bin)
 }

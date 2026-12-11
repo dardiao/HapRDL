@@ -893,6 +893,42 @@ mod tests {
         assert_eq!(cookie_attempts(&s), vec![None]);
     }
 
+    /// 跨平台地启动一个会睡 ~30 秒的子进程：Windows 没有 sleep 命令，
+    /// 用 ping -n 31 凑 30 秒（ping 是真程序，杀掉就是停掉，不会留孤儿进程）。
+    fn sleep_child() -> tokio::process::Child {
+        #[cfg(windows)]
+        {
+            let mut c = tokio::process::Command::new("ping");
+            c.args(["-n", "31", "127.0.0.1"]);
+            c.stdout(std::process::Stdio::null());
+            c.stderr(std::process::Stdio::null());
+            c.spawn().unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        }
+    }
+
+    /// 跨平台地启动一个立即成功退出的子进程：Windows 没有 true 命令。
+    fn true_child() -> tokio::process::Child {
+        #[cfg(windows)]
+        {
+            let mut c = tokio::process::Command::new("ping");
+            c.args(["-n", "1", "127.0.0.1"]);
+            c.stdout(std::process::Stdio::null());
+            c.stderr(std::process::Stdio::null());
+            c.spawn().unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::process::Command::new("true").spawn().unwrap()
+        }
+    }
+
     #[tokio::test]
     async fn wait_child_kills_on_cancel() {
         // 子进程睡 30 秒：300ms 后置取消标志，wait_child 应该很快返回 Err，而不是等 30 秒
@@ -904,10 +940,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             c2.store(true, Ordering::Relaxed);
         });
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = sleep_child();
         let start = std::time::Instant::now();
         let r = wait_child(&mut child, &Some(cancel)).await;
         assert!(r.is_err(), "取消后 wait_child 应该返回 Err");
@@ -916,7 +949,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_child_ok_when_child_finishes() {
-        let mut child = tokio::process::Command::new("true").spawn().unwrap();
+        let mut child = true_child();
         let r = wait_child(&mut child, &None).await;
         assert!(r.is_ok() && r.unwrap().success());
     }
