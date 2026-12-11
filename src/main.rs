@@ -395,6 +395,34 @@ async fn cmd_start(dest_dir: PathBuf, limit_override: Option<String>) -> Result<
     Ok(())
 }
 
+/// 不带参数时打开 GUI：双击 haprdl.exe 就进图形界面，不用再敲 `haprdl.exe gui`。
+/// Windows 上它是控制台程序，双击会留一个黑框：改成脱离控制台另起一个
+/// `haprdl gui` 子进程，自己马上退出，黑框一闪就没了；其它平台直接在
+/// 当前进程里开 GUI。子进程起不来就退回当前进程开 GUI。
+fn launch_gui_no_console() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW：子进程不建控制台窗口。
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(exe) = std::env::current_exe() {
+            if std::process::Command::new(exe)
+                .arg("gui")
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+        }
+        // 起子进程失败：退回当前进程开 GUI（会留黑框，但至少能用）。
+    }
+    if let Err(e) = gui::run_gui() {
+        eprintln!("打开图形界面失败：{:?}", e);
+        std::process::exit(1);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // 数据目录改名：老 ~/.rdl 第一次运行时搬到 ~/.haprdl（设置和任务都在里面）
@@ -572,7 +600,8 @@ async fn main() -> Result<()> {
             let url = match args.url {
                 Some(u) => u,
                 None => {
-                    println!("用法：haprdl <URL> 直接下载，或 haprdl add <URL> 加进队列。`haprdl --help` 看全部命令。");
+                    // 不带参数：直接打开图形界面（双击 haprdl.exe 就进 GUI）。
+                    launch_gui_no_console();
                     return Ok(());
                 }
             };

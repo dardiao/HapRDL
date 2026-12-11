@@ -375,10 +375,12 @@ impl DownloaderApp {
         visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, pal.border);
         visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, pal.text);
         visuals.widgets.hovered.bg_fill = pal.card_hover;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, pal.secondary);
+        // 悬停不画边框：之前悬停会冒一条黑色边框（搜索框、创建任务、批量选择都这样）。
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
         visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, pal.text);
         visuals.widgets.active.bg_fill = pal.surface;
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, pal.accent);
+        // 按下也不画边框。
+        visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
         visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, pal.text);
         visuals.widgets.open.bg_fill = pal.surface;
         visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, pal.border);
@@ -389,7 +391,8 @@ impl DownloaderApp {
             pal.accent.b(),
             70,
         );
-        visuals.selection.stroke = egui::Stroke::new(1.0, pal.accent);
+        // 焦点描边也去掉：点进搜索框会冒一圈边框，和悬停边框是同一种情况。
+        visuals.selection.stroke = egui::Stroke::NONE;
         visuals.hyperlink_color = pal.accent;
         ctx.set_visuals(visuals);
         // 字号层级（照 Gopeed）：大标题 22、正文 14、按钮 14、小字 12
@@ -1862,7 +1865,9 @@ fn draw_speed_gauge(
     downloading: usize,
     done: usize,
 ) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(168.0, 118.0), egui::Sense::hover());
+    // 宽度跟卡片走，不要写死：之前写死 168，比卡片里实际能放的 158 宽，
+    // 把筛选栏撑宽了 10px，右边就多出一条黑缝（窗口底色透出来了）。
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 118.0), egui::Sense::hover());
     let painter = ui.painter();
     let center = egui::pos2(rect.center().x, rect.bottom() - 30.0);
     let r = 60.0;
@@ -1907,14 +1912,23 @@ fn draw_speed_gauge(
     );
 }
 
-/// 28×28 小图标按钮（悬停变底色，图标是手画的）
-fn icon_button(ui: &mut egui::Ui, kind: &str, tip: &str, pal: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-    if resp.hovered() {
+/// 28×28 小图标按钮（悬停变底色，图标是手画的）。
+/// enabled=false 时灰掉、点不了（比如没有可暂停的任务时，“全部暂停”就灰掉，
+/// 免得点了没反应、看着像坏了）。
+fn icon_button(ui: &mut egui::Ui, kind: &str, tip: &str, pal: &Palette, enabled: bool) -> egui::Response {
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), sense);
+    if enabled && resp.hovered() {
         ui.painter().rect_filled(rect, 6.0, pal.card_hover);
     }
     let inner = rect.shrink(6.0);
-    let color = if resp.hovered() { pal.text } else { pal.secondary };
+    let color = if !enabled {
+        pal.muted
+    } else if resp.hovered() {
+        pal.text
+    } else {
+        pal.secondary
+    };
     draw_glyph(ui.painter(), inner, kind, color);
     resp.on_hover_text(tip)
 }
@@ -2082,7 +2096,7 @@ impl DownloaderApp {
         // 右边图标按钮（从右往左加，先加的在最右）
         child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             for (kind, tip, action) in right_icons.iter().rev() {
-                if icon_button(ui, kind, tip, &pal).clicked() {
+                if icon_button(ui, kind, tip, &pal, true).clicked() {
                     let a = match action {
                         CardAction::LocateFile(id) => CardAction::LocateFile(*id),
                         CardAction::Pause(id) => CardAction::Pause(*id),
@@ -2746,10 +2760,22 @@ impl DownloaderApp {
                     self.create_form = CreateForm::fresh(&self.auth);
                     self.show_create = true;
                 }
-                if icon_button(ui, "pause", "全部暂停", &pal).clicked() {
+                // 全部暂停/继续：没东西可停/可续就灰掉（之前一直亮着，点了没反应，看着像坏了）。
+                let (can_pause, can_resume) = {
+                    let t = self.tasks.lock().unwrap();
+                    (
+                        t.iter().any(|t| {
+                            !t.sniffed
+                                && matches!(t.status.as_str(), "下载中" | "排队")
+                        }),
+                        t.iter()
+                            .any(|t| !t.sniffed && t.status == "已暂停"),
+                    )
+                };
+                if icon_button(ui, "pause", "全部暂停", &pal, can_pause).clicked() {
                     self.pause_all();
                 }
-                if icon_button(ui, "play", "全部继续", &pal).clicked() {
+                if icon_button(ui, "play", "全部继续", &pal, can_resume).clicked() {
                     self.resume_all();
                 }
                 if ui
@@ -2765,40 +2791,7 @@ impl DownloaderApp {
         );
         // 在线更新的弹窗 / 进度（有新版本、下载中、编译中、失败时才显示）
         self.show_update_panel(ui);
-        // 批量操作条
-        if self.batch_mode && !self.selected.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(format!("已选 {} 个", self.selected.len()));
-                if ui.button("删除所选").clicked() {
-                    let ids: Vec<usize> = self.selected.iter().copied().collect();
-                    for id in ids {
-                        self.delete_task(id);
-                    }
-                }
-                if ui.button("取消选择").clicked() {
-                    self.selected.clear();
-                }
-            });
-        }
-        // 已完成页：清空已完成（原有功能保留）
-        if self.filter == Filter::Done {
-            let done = {
-                let tasks = self.tasks.lock().unwrap();
-                tasks.iter().filter(|t| t.status == "完成").count()
-            };
-            if done > 0 {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("清空已完成").clicked() {
-                            let mut tasks = self.tasks.lock().unwrap();
-                            tasks.retain(|t| t.status != "完成");
-                        }
-                    });
-                });
-            }
-        }
-        ui.separator();
-        // 任务列表
+        // 任务列表先算出来：批量操作条的全选要用同一份筛选结果
         let tasks = self.tasks.lock().unwrap().clone();
         let filtered: Vec<&GuiTask> = tasks
             .iter()
@@ -2821,6 +2814,65 @@ impl DownloaderApp {
                     || t.url.to_lowercase().contains(&q)
             })
             .collect();
+        // 批量操作条：批量模式一开就出现（之前要先选一个任务才出现，全选没地方点）
+        if self.batch_mode {
+            ui.horizontal(|ui| {
+                // 全选：当前筛选出的任务全选了就打勾，点一下全选/全不选；没任务时灰掉
+                let all = !filtered.is_empty()
+                    && filtered.iter().all(|t| self.selected.contains(&t.id));
+                let mut checked = all;
+                let resp = ui.add_enabled(
+                    !filtered.is_empty(),
+                    egui::Checkbox::new(&mut checked, "全选"),
+                );
+                if resp.changed() {
+                    if checked {
+                        for t in &filtered {
+                            self.selected.insert(t.id);
+                        }
+                    } else {
+                        for t in &filtered {
+                            self.selected.remove(&t.id);
+                        }
+                    }
+                }
+                ui.label(format!("已选 {} 个", self.selected.len()));
+                if ui
+                    .add_enabled(!self.selected.is_empty(), egui::Button::new("删除所选"))
+                    .clicked()
+                {
+                    let ids: Vec<usize> = self.selected.iter().copied().collect();
+                    for id in ids {
+                        self.delete_task(id);
+                    }
+                }
+                if ui
+                    .add_enabled(!self.selected.is_empty(), egui::Button::new("取消选择"))
+                    .clicked()
+                {
+                    self.selected.clear();
+                }
+            });
+        }
+        // 已完成页：清空已完成（原有功能保留）
+        if self.filter == Filter::Done {
+            let done = {
+                let tasks = self.tasks.lock().unwrap();
+                tasks.iter().filter(|t| t.status == "完成").count()
+            };
+            if done > 0 {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("清空已完成").clicked() {
+                            let mut tasks = self.tasks.lock().unwrap();
+                            tasks.retain(|t| t.status != "完成");
+                        }
+                    });
+                });
+            }
+        }
+        ui.separator();
+        // 任务列表（筛选结果上面已经算好了）
         egui::ScrollArea::vertical().show(ui, |ui| {
             if filtered.is_empty() {
                 ui.add_space(40.0);

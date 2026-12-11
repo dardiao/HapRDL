@@ -41,6 +41,10 @@ cbc = "0.1"
 cipher = { version = "0.4", features = ["block-padding", "alloc"] }
 roxmltree = "0.20"
 
+[build-dependencies]
+# Windows 上把 assets/icon.ico 嵌进 exe（build.rs 用）
+winres = "0.1"
+
 # V2 可选：BitTorrent（默认不开启，避免首次编译太重）
 # librqbit = { version = "9", optional = true }
 # [features]
